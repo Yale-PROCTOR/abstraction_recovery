@@ -1,0 +1,12 @@
+[project]
+name = "abstraction-recovery"
+version = "0.0.1"
+description = "proctor stage: LLM-driven abstraction recovery"
+requires-python = ">=3.12"
+dependencies = [
+    # Add your LLM/agent SDK of choice here — this stage owns its own
+    # dependencies (per-stage venv via `uv run --project`). If you want
+    # the framework's shared LLM client / prompt library / context
+    # retrieval instead of your own, depend on proctor:
+    #   "proctor @ git+https://github.com/Ramla-I/proctor.git@orchestrator",
+]
