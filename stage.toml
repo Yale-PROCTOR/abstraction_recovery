@@ -1,0 +1,18 @@
+id = "abstraction_recovery"
+version = "0.0.1"
+description = "Replace C-idiom data structures with idiomatic Rust abstractions (LLM-driven)."
+
+exec = ["python3", "main.py"]
+
+[requires]
+c_project = "optional"       # original C source, useful as prompt reference
+rust_project = "required"    # crat output, carrying proctor.toml
+test_package = "required"    # validation loop needs the tests
+
+[produces]
+rust_project = true
+
+[config]
+abstractions = { type = "array", default = ["vec"], doc = "abstraction kinds to attempt" }
+max_repair_iterations = { type = "integer", default = 3, doc = "LLM repair attempts per candidate" }
+on_give_up = { type = "string", default = "skip", doc = "skip = fail-open (forward input unchanged) | fail" }
