@@ -132,8 +132,10 @@ _TURNS: dict[str, int] = {"n": 0}
 # generalized — dropped the test-case-specific stb_ds/`arr*` names (cases are
 # unseen) and broadened from dynamic-array->Vec to the full family of C data
 # structures -> std collections (Vec/VecDeque/HashMap/HashSet/BinaryHeap/
-# BTreeMap/BTreeSet). Repair reworded to match (still v1 shape).
-_PROMPT_VERSION = {"identify": 2, "transform": 2, "repair": 2}
+# BTreeMap/BTreeSet); repair reworded. transform v3: change ONLY the data
+# structure's definition + usage, leave all other code untouched even if
+# unidiomatic/unsafe (other stages own those).
+_PROMPT_VERSION = {"identify": 2, "transform": 3, "repair": 2}
 
 
 def _account(kind: str, prompt: str, result: dict[str, Any]) -> str:
@@ -204,8 +206,12 @@ Rules:
   effects the test vectors check.
 - Back the structure with `{target}` and express its operations through
   that collection's API; remove the now-dead hand-rolled allocation /
-  linking / hashing / balancing code it subsumes. Keep the change
-  localized to this one structure.
+  linking / hashing / balancing code it subsumes.
+- Change ONLY this data structure: its type/definition and the code that
+  reads or writes it. Do NOT modify any other code, and do NOT "improve"
+  unrelated lines even if they look unidiomatic or unsafe -- leave the rest
+  byte-for-byte unchanged. Other pipeline stages own those; this keeps the
+  change small, reviewable, and cleanly attributable per stage.
 - The crate MUST still compile. Run `cargo build` and fix any errors you
   introduce before finishing.
 """

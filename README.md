@@ -35,7 +35,10 @@ stage:
 2. **Transform** — for each candidate, runs `claude` (may edit files and
    run `cargo`) to back the structure with its target collection
    (`Vec`/`VecDeque`/`HashMap`/…), **preserving the exact signatures and
-   `#[no_mangle]`/`extern "C"` linkage** and observable behavior.
+   `#[no_mangle]`/`extern "C"` linkage** and observable behavior. It changes
+   **only** that data structure's definition and its uses — other code is
+   left untouched even if unidiomatic or unsafe (those belong to other
+   stages, and it keeps each stage's metric delta cleanly attributable).
 3. **Validate + repair** — `cargo build`; on failure, feed the compiler
    errors back to `claude` and retry, up to `max_repair_iterations`.
 4. **Fail-open** — if nothing is found, or nothing validates, the stage
