@@ -128,6 +128,12 @@ _USAGE: dict[str, Any] = {
 _MODELS: dict[str, str] = {}  # model name -> provider
 _PROMPTS: list[dict[str, Any]] = []
 _TURNS: dict[str, int] = {"n": 0}
+# Prompt versions (bump when a prompt changes). v2: identify/transform
+# generalized — dropped the test-case-specific stb_ds/`arr*` names (cases are
+# unseen) and broadened from dynamic-array->Vec to the full family of C data
+# structures -> std collections (Vec/VecDeque/HashMap/HashSet/BinaryHeap/
+# BTreeMap/BTreeSet). Repair reworded to match (still v1 shape).
+_PROMPT_VERSION = {"identify": 2, "transform": 2, "repair": 2}
 
 
 def _account(kind: str, prompt: str, result: dict[str, Any]) -> str:
@@ -140,7 +146,7 @@ def _account(kind: str, prompt: str, result: dict[str, Any]) -> str:
     _TURNS["n"] += int(result.get("num_turns", 0) or 0)
     for model in result.get("modelUsage") or {}:
         _MODELS[str(model)] = "anthropic"
-    _PROMPTS.append({"id": kind, "version": 1})
+    _PROMPTS.append({"id": kind, "version": _PROMPT_VERSION.get(kind, 1)})
     return str(result.get("result", ""))
 
 
@@ -158,38 +164,48 @@ def _tail() -> dict[str, Any]:
 
 _IDENTIFY_PROMPT = """\
 This Rust crate was produced by C2Rust + CRAT (automatic C->Rust
-translation), so it is raw, unsafe, C-idiom code.
+translation), so it is raw, unsafe, C-idiom code -- and it often
+re-implements a well-known data structure by hand.
 
-Find a MINIMAL set of self-contained functions that implement a C-style
-manual DYNAMIC ARRAY -- e.g. a raw `*mut T` grown/reallocated by hand, or
-an stb_ds-style `arr*` push/delete/free pattern on a function-LOCAL
-array -- that could be rewritten with Rust's `std::vec::Vec` WITHOUT
-changing the crate's `extern "C"` public API.
+Find a MINIMAL set of well-contained C-style data structures that a Rust
+standard-library collection could replace WITHOUT changing the crate's
+`extern "C"` public API. Recognize these patterns and the `kind` to report:
 
-Strongly prefer ONE small function that allocates, fills, and frees its
-OWN local array. Do NOT pick shared allocator/library helpers used across
-many call sites.
+  - growable/dynamic array, manual stack (LIFO)      -> vec        (Vec)
+  - queue, deque, ring / circular buffer             -> vecdeque   (VecDeque)
+  - singly / doubly linked list                      -> vec  or  vecdeque
+  - hash table / hash map                            -> hashmap    (HashMap)
+  - hash set                                         -> hashset    (HashSet)
+  - priority queue / binary heap                     -> binaryheap (BinaryHeap)
+  - ordered / balanced-BST map (AVL, red-black, ...) -> btreemap   (BTreeMap)
+  - ordered / balanced-BST set                       -> btreeset   (BTreeSet)
+
+Prefer a structure with a clear implementation boundary (its own type and
+functions) whose semantics the std collection preserves. Skip anything a
+std collection cannot faithfully match.
 
 Output ONLY a JSON array (no prose). Each item:
-{{"file": "<path relative to crate root>", "function": "<fn name>",
-  "kind": "vec", "description": "<one line>"}}
+{{"file": "<path relative to crate root>",
+  "function": "<a representative fn of the structure, or its core type's ctor>",
+  "kind": "<vec|vecdeque|hashmap|hashset|binaryheap|btreemap|btreeset>",
+  "description": "<one line: what it is and where>"}}
 No candidates -> []. At most {max} items.
 """
 
 _TRANSFORM_PROMPT = """\
-In this Rust crate (C2Rust+CRAT output), rewrite the function
-`{function}` in `{file}` so its internal manual dynamic array is replaced
-by an idiomatic Rust `std::vec::Vec`.
+In this Rust crate (C2Rust+CRAT output), replace the hand-written data
+structure that `{function}` in `{file}` belongs to with the idiomatic Rust
+collection `{target}`.
 
 Rules:
-- Preserve the function's EXACT signature and any `extern "C"` /
-  `#[no_mangle]` linkage. The public API must not change.
-- Preserve observable behavior: same elements pushed/removed in the same
-  order, same effects.
-- Replace manual grow/alloc / `arrpush` / `arrdel` / `arrdelswap` /
-  `arrfree` (or raw pointer + realloc) with `Vec::push`, `Vec::remove`,
-  `Vec::swap_remove`, etc.
-- Keep the change MINIMAL and localized to this one function.
+- Preserve the EXACT public API: every `extern "C"` / `#[no_mangle]`
+  function keeps its signature and linkage. Callers must not notice.
+- Preserve observable behavior: the same results, ordering, and side
+  effects the test vectors check.
+- Back the structure with `{target}` and express its operations through
+  that collection's API; remove the now-dead hand-rolled allocation /
+  linking / hashing / balancing code it subsumes. Keep the change
+  localized to this one structure.
 - The crate MUST still compile. Run `cargo build` and fix any errors you
   introduce before finishing.
 """
@@ -200,10 +216,21 @@ Your rewrite of `{function}` in `{file}` left the crate not compiling.
 
 {errors}
 
-Fix ONLY what is needed so `cargo build` succeeds, keeping the Vec-based
-rewrite and the original signature / `extern "C"` linkage. Run
-`cargo build` to confirm before finishing.
+Fix ONLY what is needed so `cargo build` succeeds, keeping the
+std-collection rewrite and the original signature / `extern "C"` linkage.
+Run `cargo build` to confirm before finishing.
 """
+
+#: candidate `kind` -> the Rust std collection the transform targets.
+_KIND_TARGET = {
+    "vec": "Vec",
+    "vecdeque": "VecDeque",
+    "hashmap": "HashMap",
+    "hashset": "HashSet",
+    "binaryheap": "BinaryHeap",
+    "btreemap": "BTreeMap",
+    "btreeset": "BTreeSet",
+}
 
 
 def identify_candidates(
@@ -235,7 +262,10 @@ def transform_candidate(
     manifest: dict[str, Any],
     config: dict[str, Any],
 ) -> None:
-    prompt = _TRANSFORM_PROMPT.format(function=candidate.function, file=candidate.file)
+    target = _KIND_TARGET.get(candidate.kind, "Vec")
+    prompt = _TRANSFORM_PROMPT.format(
+        function=candidate.function, file=candidate.file, target=target
+    )
     result = _run_claude(
         prompt, project, allowed_tools=_EDIT_TOOLS, max_turns=30, timeout=900
     )
