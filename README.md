@@ -2,8 +2,25 @@
 
 A PROCTOR pipeline stage that replaces C-idiom data structures in a
 C2Rust + CRAT translation with idiomatic Rust abstractions, driven by the
-**Claude Code** CLI. This is a minimal implementation: it recovers a
-small, self-contained set of manual **dynamic arrays** into `Vec`.
+**Claude Code** CLI. It recovers a minimal set of hand-written C data
+structures into Rust standard-library collections.
+
+Covered data structures → Rust target (per the design doc, §3.1
+"Abstraction Recovery"):
+
+| C-idiom data structure | Rust target |
+| --- | --- |
+| growable/dynamic array, manual stack (LIFO) | `Vec` |
+| queue, deque, ring / circular buffer | `VecDeque` |
+| singly / doubly linked list | `Vec` / `VecDeque` |
+| hash table / hash map | `HashMap` |
+| hash set | `HashSet` |
+| priority queue / binary heap | `BinaryHeap` |
+| ordered / balanced-BST map (AVL, red-black, …) | `BTreeMap` |
+| ordered / balanced-BST set | `BTreeSet` |
+
+(Memory pools, arenas, intrusive and self-referential structures — also in
+the design doc — are out of scope for this std-collection mapping.)
 
 ## What it does
 
@@ -11,14 +28,17 @@ Given a translated Rust crate (crat output, carrying `proctor.toml`), the
 stage:
 
 1. **Identify** — runs `claude` (read-only) to survey the crate for a
-   minimal set of functions implementing a C-style manual dynamic array
-   (raw `*mut T` grown by hand, or an `stb_ds` `arr*` push/delete/free
-   pattern on a function-local array) that could become a `Vec` without
-   changing the crate's `extern "C"` API. Returns a JSON candidate list.
+   minimal set of well-contained hand-written data structures (from the
+   table above) that a Rust std collection could replace without changing
+   the crate's `extern "C"` API. Each candidate carries the target `kind`
+   (`vec`, `vecdeque`, `hashmap`, …). Returns a JSON candidate list.
 2. **Transform** — for each candidate, runs `claude` (may edit files and
-   run `cargo`) to rewrite the function using `std::vec::Vec`
-   (`push`/`remove`/`swap_remove`, …), **preserving the exact signature
-   and `#[no_mangle]`/`extern "C"` linkage** and observable behavior.
+   run `cargo`) to back the structure with its target collection
+   (`Vec`/`VecDeque`/`HashMap`/…), **preserving the exact signatures and
+   `#[no_mangle]`/`extern "C"` linkage** and observable behavior. It changes
+   **only** that data structure's definition and its uses — other code is
+   left untouched even if unidiomatic or unsafe (those belong to other
+   stages, and it keeps each stage's metric delta cleanly attributable).
 3. **Validate + repair** — `cargo build`; on failure, feed the compiler
    errors back to `claude` and retry, up to `max_repair_iterations`.
 4. **Fail-open** — if nothing is found, or nothing validates, the stage
