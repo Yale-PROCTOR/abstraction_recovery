@@ -320,38 +320,55 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
         "config_used": config,
     }
 
-    candidates = identify_candidates(src, manifest, config)
-    if not candidates:
-        return {
-            **base,
-            **_tail(),
-            "status": "skipped",
-            "metrics": {"candidates": 0},
-            "metadata": {"reason": "no candidate abstractions found"},
-            "error": None,
-        }
-
-    if dst.exists():
-        shutil.rmtree(dst)
-    shutil.copytree(src, dst)
-
+    candidates: list[Candidate] = []
     applied: list[dict[str, str]] = []
-    for candidate in candidates:
-        transform_candidate(dst, candidate, manifest, config)
-        ok, detail = validate(dst)
-        attempts = 0
-        while not ok and attempts < max_repair:
-            repair_candidate(dst, candidate, detail, config)
-            ok, detail = validate(dst)
-            attempts += 1
-        if ok:
-            applied.append({"kind": candidate.kind, "function": candidate.function})
+    give_up = ""
+    try:
+        candidates = identify_candidates(src, manifest, config)
+        if not candidates:
+            return {
+                **base,
+                **_tail(),
+                "status": "skipped",
+                "metrics": {"candidates": 0},
+                "metadata": {"reason": "no candidate abstractions found"},
+                "error": None,
+            }
 
-    ok, detail = validate(dst)
+        if dst.exists():
+            shutil.rmtree(dst)
+        shutil.copytree(src, dst)
+
+        for candidate in candidates:
+            transform_candidate(dst, candidate, manifest, config)
+            ok, detail = validate(dst)
+            attempts = 0
+            while not ok and attempts < max_repair:
+                repair_candidate(dst, candidate, detail, config)
+                ok, detail = validate(dst)
+                attempts += 1
+            if ok:
+                applied.append({"kind": candidate.kind, "function": candidate.function})
+    except ClaudeError as exc:
+        # The claude CLI crashed or ran out of turns (e.g. max_turns). Treat it
+        # as a give-up: fall through to the give-up handling below so we NEVER
+        # leave partially-edited, non-building code behind — fail-open restores
+        # the input crate, matching the "recovery can never sink a run" contract.
+        give_up = f"claude error: {exc}"
+
+    if give_up:
+        ok, detail = False, give_up
+    elif dst.exists():
+        ok, detail = validate(dst)
+    else:
+        ok, detail = False, "no output produced"
     shutil.rmtree(dst / "target", ignore_errors=True)
 
     if not ok or not applied:
         reason = detail or "no candidate transformed cleanly"
+        # Either way, don't hand a broken crate downstream: drop our output dir
+        # so the orchestrator forwards the (validating) input crate.
+        shutil.rmtree(dst, ignore_errors=True)
         if config.get("on_give_up", "skip") == "fail":
             return {
                 **base,
@@ -360,7 +377,6 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                 "metrics": {"candidates": len(candidates), "applied": len(applied)},
                 "error": f"abstraction recovery did not validate: {reason[:500]}",
             }
-        shutil.rmtree(dst, ignore_errors=True)  # fail-open: forward input
         return {
             **base,
             **_tail(),
