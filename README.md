@@ -93,7 +93,10 @@ to a **backend** chosen by `config.backend`:
   `urllib`, no SDK). Because the model only sees the one file you hand it, it
   can't wander into tests, exhaust a turn budget, or edit unrelated files.
   Config: `llm_model` (or `OPENAI_MODEL` env, default `gpt-4o`),
-  `llm_temperature` (optional).
+  `llm_temperature` (optional), `llm_seed` (optional, best-effort
+  reproducibility). Note: reasoning models such as `gpt-5.6` pin
+  `temperature=1` and don't honor `seed` deterministically — rely on the
+  pipeline gate, not the prompt, to keep borderline recoveries safe.
 
 Shared, backend-independent pieces (candidate model, kind→collection map, the
 identify prompt, `cargo build` validation) live in `common.py`.

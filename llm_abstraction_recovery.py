@@ -98,6 +98,8 @@ def _chat(
     }
     if "llm_temperature" in config:  # omit by default -> compatible with all models
         payload["temperature"] = config["llm_temperature"]
+    if "llm_seed" in config:  # best-effort reproducibility (temperature-pinned models)
+        payload["seed"] = config["llm_seed"]
     data = json.dumps(payload).encode("utf-8")
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
 
