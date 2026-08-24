@@ -87,9 +87,13 @@ to a **backend** chosen by `config.backend`:
 
 - **`claude`** (default) — `claude_abstraction_recovery.py`, the Claude Code
   agentic CLI. The agent edits files and runs cargo itself.
-- **`llm`** — `llm_abstraction_recovery.py`, a single-prompt LLM loop (identify
-  in one call, transform/repair as file-scoped single-shot calls driven by the
-  shared cargo-build loop). *(in progress)*
+- **`llm`** — `llm_abstraction_recovery.py`, a single-prompt **OpenAI/GPT**
+  loop: identify in one call, transform/repair as file-scoped single-shot
+  calls driven by the shared cargo-build loop. Self-contained (stdlib
+  `urllib`, no SDK). Because the model only sees the one file you hand it, it
+  can't wander into tests, exhaust a turn budget, or edit unrelated files.
+  Config: `llm_model` (or `OPENAI_MODEL` env, default `gpt-4o`),
+  `llm_temperature` (optional).
 
 Shared, backend-independent pieces (candidate model, kind→collection map, the
 identify prompt, `cargo build` validation) live in `common.py`.
