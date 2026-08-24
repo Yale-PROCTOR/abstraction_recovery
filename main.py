@@ -134,8 +134,11 @@ _TURNS: dict[str, int] = {"n": 0}
 # structures -> std collections (Vec/VecDeque/HashMap/HashSet/BinaryHeap/
 # BTreeMap/BTreeSet); repair reworded. transform v3: change ONLY the data
 # structure's definition + usage, leave all other code untouched even if
-# unidiomatic/unsafe (other stages own those).
-_PROMPT_VERSION = {"identify": 2, "transform": 3, "repair": 2}
+# unidiomatic/unsafe (other stages own those). identify v3: strict candidate
+# judgment -- reject structures with no faithful std match (Bloom filter, pool,
+# intrusive), APIs that expose internal node pointers or the raw backing store
+# (get_buffer / thin opaque + struct_size), or that span multiple files.
+_PROMPT_VERSION = {"identify": 3, "transform": 3, "repair": 2}
 
 
 def _account(kind: str, prompt: str, result: dict[str, Any]) -> str:
@@ -183,8 +186,30 @@ standard-library collection could replace WITHOUT changing the crate's
   - ordered / balanced-BST set                       -> btreeset   (BTreeSet)
 
 Prefer a structure with a clear implementation boundary (its own type and
-functions) whose semantics the std collection preserves. Skip anything a
-std collection cannot faithfully match.
+functions in one place) whose semantics a std collection preserves exactly.
+
+Be a STRICT judge: report a candidate ONLY if it is a clean, self-contained,
+layout-independent swap. Do NOT report a structure when ANY of these hold --
+a missed recovery is free, but a bad one costs correctness or adds unsafe:
+
+  - No faithful std match: its defining behavior isn't one a std collection
+    provides -- a Bloom filter, memory pool / arena, or an intrusive /
+    self-referential structure. A std collection would fake or lose the
+    semantics, so leave it alone.
+  - The public API hands out or accepts POINTERS INTO its internal
+    nodes/slots (returns `*mut Node`, callers walk `->next`, etc.). Backing
+    that with a std collection either breaks the API or forces a pointless
+    `malloc`->one-element-`Vec` swap that only adds code and unsafe -- skip it.
+  - Its internal LAYOUT is externally observable: the API exposes the raw
+    backing store (a `*_get_buffer` / `*_raw` / `*_data` accessor returning
+    the internal array), OR the type is opaque with only a `*_struct_size`
+    plus a thin op set (push/pop/enqueue) and no field accessors -- meaning
+    callers or a test harness read its exact buffer / indices / capacity. A
+    std collection lays memory out differently, so the swap cannot match.
+  - It is woven through application logic or spread across several files
+    rather than being one self-contained module.
+
+When unsure, DO NOT report it.
 
 Output ONLY a JSON array (no prose). Each item:
 {{"file": "<path relative to crate root>",

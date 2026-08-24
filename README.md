@@ -30,8 +30,16 @@ stage:
 1. **Identify** — runs `claude` (read-only) to survey the crate for a
    minimal set of well-contained hand-written data structures (from the
    table above) that a Rust std collection could replace without changing
-   the crate's `extern "C"` API. Each candidate carries the target `kind`
-   (`vec`, `vecdeque`, `hashmap`, …). Returns a JSON candidate list.
+   the crate's `extern "C"` API. It is a **strict judge** and rejects a
+   candidate when the swap wouldn't be clean: no faithful std match (Bloom
+   filter, memory pool/arena, intrusive/self-referential structure); an API
+   that hands out **pointers into internal nodes** (`*mut Node`, `->next`)
+   or **exposes the raw backing store** (a `get_buffer`/`*_raw` accessor, or
+   an opaque type with only `struct_size` + a thin op set — the harness then
+   reads its exact buffer/indices/capacity, which a std collection lays out
+   differently); or a structure spread across several files. Each surviving
+   candidate carries the target `kind` (`vec`, `vecdeque`, `hashmap`, …).
+   Returns a JSON candidate list (`[]` when nothing qualifies).
 2. **Transform** — for each candidate, runs `claude` (may edit files and
    run `cargo`) to back the structure with its target collection
    (`Vec`/`VecDeque`/`HashMap`/…), **preserving the exact signatures and
