@@ -1,10 +1,12 @@
-"""Fail-open contract for run_stage: a claude crash / max_turns, or a
+"""Fail-open contract for run_stage: a backend crash / max_turns, or a
 transform that won't validate, must NEVER leave partially-edited code behind —
 the stage drops its output dir and reports skipped so the orchestrator forwards
-the input crate. The claude calls and `cargo build` are stubbed."""
+the input crate. The backend's identify/transform/repair and `cargo build` are
+stubbed (run_stage dispatches to the backend module, so we patch it there)."""
 
 from pathlib import Path
 
+import claude_abstraction_recovery as claude
 import main
 
 
@@ -29,14 +31,16 @@ def _cand() -> "main.Candidate":
     return main.Candidate(kind="vec", file="a.rs", function="f", description="d")
 
 
-def test_claude_crash_fails_open(tmp_path, monkeypatch):
+def test_backend_crash_fails_open(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
-    monkeypatch.setattr(main, "identify_candidates", lambda *a, **k: [_cand()])
+    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
 
     def boom(*a, **k):
-        raise main.ClaudeError("claude exited 1: Reached maximum number of turns (30)")
+        raise claude.ClaudeError(
+            "claude exited 1: Reached maximum number of turns (30)"
+        )
 
-    monkeypatch.setattr(main, "transform_candidate", boom)
+    monkeypatch.setattr(claude, "transform_candidate", boom)
 
     out = main.run_stage(_envelope(src, dst))
     assert out["status"] == "skipped"  # not "failure"
@@ -46,9 +50,9 @@ def test_claude_crash_fails_open(tmp_path, monkeypatch):
 
 def test_validate_fail_fails_open(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
-    monkeypatch.setattr(main, "identify_candidates", lambda *a, **k: [_cand()])
-    monkeypatch.setattr(main, "transform_candidate", lambda *a, **k: None)
-    monkeypatch.setattr(main, "repair_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
+    monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(claude, "repair_candidate", lambda *a, **k: None)
     monkeypatch.setattr(main, "validate", lambda p: (False, "build failed"))
 
     out = main.run_stage(_envelope(src, dst))
@@ -60,12 +64,12 @@ def test_crash_with_on_give_up_fail_reports_failure_but_no_partial(
     tmp_path, monkeypatch
 ):
     src, dst = _src(tmp_path), tmp_path / "out"
-    monkeypatch.setattr(main, "identify_candidates", lambda *a, **k: [_cand()])
+    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
 
     def boom(*a, **k):
-        raise main.ClaudeError("boom")
+        raise claude.ClaudeError("boom")
 
-    monkeypatch.setattr(main, "transform_candidate", boom)
+    monkeypatch.setattr(claude, "transform_candidate", boom)
 
     out = main.run_stage(_envelope(src, dst, {"on_give_up": "fail"}))
     assert out["status"] == "failure"
@@ -74,8 +78,8 @@ def test_crash_with_on_give_up_fail_reports_failure_but_no_partial(
 
 def test_success_keeps_output(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
-    monkeypatch.setattr(main, "identify_candidates", lambda *a, **k: [_cand()])
-    monkeypatch.setattr(main, "transform_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
+    monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
     monkeypatch.setattr(main, "validate", lambda p: (True, ""))
 
     out = main.run_stage(_envelope(src, dst))

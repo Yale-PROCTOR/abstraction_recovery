@@ -74,14 +74,30 @@ Produces `rust_project`. Self-reports `models`, `usage`, and `prompts`.
 
 | key | default | meaning |
 |---|---|---|
+| `backend` | `"claude"` | identify/transform/repair engine: `claude` \| `llm` |
 | `max_candidates` | `1` | max data structures to attempt (minimal) |
-| `max_repair_iterations` | `3` | LLM repair attempts per candidate |
+| `max_repair_iterations` | `3` | repair attempts per candidate |
 | `on_give_up` | `"skip"` | `skip` = fail-open (forward input) \| `fail` |
+
+## Implementation
+
+`main.py` owns only the backend-independent orchestration (fail-open, the
+copy → transform → validate → repair loop, the output envelope) and dispatches
+to a **backend** chosen by `config.backend`:
+
+- **`claude`** (default) — `claude_abstraction_recovery.py`, the Claude Code
+  agentic CLI. The agent edits files and runs cargo itself.
+- **`llm`** — `llm_abstraction_recovery.py`, a single-prompt LLM loop (identify
+  in one call, transform/repair as file-scoped single-shot calls driven by the
+  shared cargo-build loop). *(in progress)*
+
+Shared, backend-independent pieces (candidate model, kind→collection map, the
+identify prompt, `cargo build` validation) live in `common.py`.
 
 ## Requirements
 
-- `claude` (Claude Code CLI) on `PATH`, and `ANTHROPIC_API_KEY` in the
-  environment.
+- The `claude` backend needs `claude` (Claude Code CLI) on `PATH` and
+  `ANTHROPIC_API_KEY`. The `llm` backend needs an API key for its provider.
 
 ## Sandbox
 
