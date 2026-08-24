@@ -56,7 +56,7 @@ _USAGE: dict[str, Any] = {
 }
 _MODELS: dict[str, str] = {}
 _PROMPTS: list[dict[str, Any]] = []
-_PROMPT_VERSION = {"identify": 3, "transform": 1, "repair": 1}
+_PROMPT_VERSION = {"identify": 4, "transform": 1, "repair": 1}
 
 
 def tail() -> dict[str, Any]:
@@ -251,13 +251,18 @@ recovers cleanly this way.
 Before reporting, apply three tests -- DECLINE (report nothing) if any clearly
 fails:
 
-  1. OWNERSHIP -- does the structure OWN and ALLOCATE its elements? A std
-     collection owns and hides its storage. Decline if instead it only links or
-     points to memory the CALLER owns: an intrusive structure (the element `T`
-     lives in the caller's own struct, reached by `container_of` or embedded
-     next/prev links), an allocator / memory pool / arena (it hands back raw
-     interior pointers into memory it manages), or any function that returns the
-     caller's own node/address. It owns nothing, so no std collection fits.
+  1. OWNERSHIP -- does the structure ALLOCATE and OWN its nodes/elements? A
+     normal tree, heap, list, or map that allocates its own nodes internally is
+     FINE -- report it (a balanced BST -> `BTreeMap`/`BTreeSet`, a heap ->
+     `BinaryHeap`). Being self-referential (nodes with next/prev/child pointers)
+     is NOT a disqualifier when the structure allocates and owns those nodes.
+     Decline ONLY when it owns NOTHING: a genuinely INTRUSIVE structure (the
+     link fields live in the CALLER's payload type and the structure allocates
+     nothing -- nodes reached by `container_of` from a member offset), an
+     allocator / memory pool / arena that hands back interior pointers into
+     memory it manages, or a function that returns the caller's own node/
+     address. A std collection owns and hides its storage, so only the
+     owns-nothing case is impossible.
 
   2. CONTRACT -- does the public API's OBSERVABLE output pin the exact C
      representation or a non-standard policy? Decline if it publishes the raw
