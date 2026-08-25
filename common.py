@@ -49,18 +49,24 @@ KIND_TARGET = {
     "btreeset": "BTreeSet",
 }
 
-#: shared across backends; bump when the survey wording changes.
-IDENTIFY_VERSION = 3
+#: shared across backends; bump when the survey wording changes. v5:
+#: principle-based (Ownership / Contract / Gap) + field-sync, now the single
+#: shared identify prompt for both the claude and llm backends.
+IDENTIFY_VERSION = 5
 
-# The survey prompt is backend-independent: it asks the model to name a minimal
-# set of recoverable data structures and return a JSON array. Both the agentic
-# and single-prompt backends use it verbatim.
+# The survey prompt is backend-independent -- both the agentic (claude) and the
+# single-prompt (llm) backends use it verbatim. It is deliberately NOT "when
+# unsure, skip": a single-shot call burns no turn budget and the pipeline gate
+# rejects any recovery that regresses the vectors, so the right posture is
+# "attempt clean textbook recoveries, decline only on a specific disqualifier".
+# The three disqualifiers (Ownership / Contract / Gap) come from the B03
+# benchmark report's root-cause taxonomy, stated case-agnostically.
 IDENTIFY_PROMPT = """\
 This Rust crate was produced by C2Rust + CRAT (automatic C->Rust
 translation), so it is raw, unsafe, C-idiom code -- and it often
 re-implements a well-known data structure by hand.
 
-Find a MINIMAL set of well-contained C-style data structures that a Rust
+Find the single best self-contained C-style data structure that a Rust
 standard-library collection could replace WITHOUT changing the crate's
 `extern "C"` public API. Recognize these patterns and the `kind` to report:
 
@@ -73,38 +79,61 @@ standard-library collection could replace WITHOUT changing the crate's
   - ordered / balanced-BST map (AVL, red-black, ...) -> btreemap   (BTreeMap)
   - ordered / balanced-BST set                       -> btreeset   (BTreeSet)
 
-Prefer a structure with a clear implementation boundary (its own type and
-functions in one place) whose semantics a std collection preserves exactly.
+A plain array / stack / queue / deque / hash table / hash set / priority queue
+/ ordered map / ordered set with a normal push/pop/get/insert-style API IS a
+good candidate -- REPORT it. Recovering it is the whole point, and a later
+verification step checks correctness, so you do NOT need to be certain the swap
+is perfect.
 
-Be a STRICT judge: report a candidate ONLY if it is a clean, self-contained,
-layout-independent swap. Do NOT report a structure when ANY of these hold --
-a missed recovery is free, but a bad one costs correctness or adds unsafe:
+A public struct FIELD that exposes the backing pointer or capacity (e.g.
+`data: *mut T`, `alloced`) is NOT a reason to decline: keep the field and sync
+it to the new collection after each change --
+`(*p).data = v.as_mut_ptr(); (*p).alloced = v.capacity() as _;`. A `Vec` holds
+its elements contiguously in logical order, so a dynamic array or stack
+recovers cleanly this way.
 
-  - No faithful std match: its defining behavior isn't one a std collection
-    provides -- a Bloom filter, memory pool / arena, or an intrusive /
-    self-referential structure. A std collection would fake or lose the
-    semantics, so leave it alone.
-  - The public API hands out or accepts POINTERS INTO its internal
-    nodes/slots (returns `*mut Node`, callers walk `->next`, etc.). Backing
-    that with a std collection either breaks the API or forces a pointless
-    `malloc`->one-element-`Vec` swap that only adds code and unsafe -- skip it.
-  - Its internal LAYOUT is externally observable: the API exposes the raw
-    backing store (a `*_get_buffer` / `*_raw` / `*_data` accessor returning
-    the internal array), OR the type is opaque with only a `*_struct_size`
-    plus a thin op set (push/pop/enqueue) and no field accessors -- meaning
-    callers or a test harness read its exact buffer / indices / capacity. A
-    std collection lays memory out differently, so the swap cannot match.
-  - It is woven through application logic or spread across several files
-    rather than being one self-contained module.
+Before reporting, apply three tests -- DECLINE (report nothing) if any clearly
+fails:
 
-When unsure, DO NOT report it.
+  1. OWNERSHIP -- does the structure ALLOCATE and OWN its nodes/elements? A
+     normal tree, heap, list, or map that allocates its own nodes internally is
+     FINE -- report it (a balanced BST -> `BTreeMap`/`BTreeSet`, a heap ->
+     `BinaryHeap`). Being self-referential (nodes with next/prev/child pointers)
+     is NOT a disqualifier when the structure allocates and owns those nodes.
+     Decline ONLY when it owns NOTHING: a genuinely INTRUSIVE structure (the
+     link fields live in the CALLER's payload type and the structure allocates
+     nothing -- nodes reached by `container_of` from a member offset), an
+     allocator / memory pool / arena that hands back interior pointers into
+     memory it manages, or a function that returns the caller's own node/
+     address. A std collection owns and hides its storage, so only the
+     owns-nothing case is impossible.
+
+  2. CONTRACT -- does the public API's OBSERVABLE output pin the exact C
+     representation or a non-standard policy? Decline if it publishes the raw
+     backing array (a `*_get_buffer` / `*_raw` / `*_data` accessor, stale
+     capacity-sized slots included); if callers navigate internal NODES
+     (returns `*mut Node`, steps `list_next` / `->next`, inserts relative to a
+     node); if callers observe the internal ORDER of an implementation-ordered
+     store (a binary-heap array, a ring buffer's physical / wrapped slots); if
+     an iterator re-emits internal nodes; or if outputs encode non-standard
+     behavior (e.g. non-FIFO). A std collection lays memory out and orders
+     elements its own way.
+
+  3. GAP -- is there actually something to recover? Decline a Bloom filter or a
+     plain bit-table-over-integers (already idiomatic Rust), or any structure
+     whose defining behavior no std collection provides.
+
+Do NOT decline merely because a field exposes a pointer/capacity you can sync,
+because you are unsure whether the layout is tested, or because the code is
+unsafe C-idiom. If no disqualifier clearly applies, REPORT the best candidate
+and let verification decide.
 
 Output ONLY a JSON array (no prose). Each item:
 {{"file": "<path relative to crate root>",
   "function": "<a representative fn of the structure, or its core type's ctor>",
   "kind": "<vec|vecdeque|hashmap|hashset|binaryheap|btreemap|btreeset>",
   "description": "<one line: what it is and where>"}}
-No candidates -> []. At most {max} items.
+No suitable candidate -> []. At most {max} items.
 """
 
 

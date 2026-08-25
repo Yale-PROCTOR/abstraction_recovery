@@ -80,10 +80,23 @@ def _run_claude(
         raise ClaudeError(
             f"claude exited {proc.returncode}: {(proc.stderr or proc.stdout)[-1000:]}"
         )
+    # Newer claude CLIs may print a warning line (e.g. "claude.ai connectors
+    # are disabled ...") to stdout before the JSON result, so parse from the
+    # first `{` rather than assuming stdout is pure JSON.
+    out = proc.stdout or ""
     try:
-        return json.loads(proc.stdout)  # type: ignore[no-any-return]
-    except json.JSONDecodeError as exc:
-        raise ClaudeError(f"claude produced non-JSON output: {exc}") from exc
+        result = json.loads(out)
+    except json.JSONDecodeError:
+        start = out.find("{")
+        if start == -1:
+            raise ClaudeError(f"claude produced no JSON: {out[-500:]}") from None
+        try:
+            result = json.loads(out[start:])
+        except json.JSONDecodeError as exc:
+            raise ClaudeError(f"claude produced non-JSON output: {exc}") from exc
+    if result.get("is_error"):
+        raise ClaudeError(f"claude reported an error: {result.get('result', '')[:300]}")
+    return result  # type: ignore[no-any-return]
 
 
 # accumulated across all claude calls, for self-reporting (shapes match the
