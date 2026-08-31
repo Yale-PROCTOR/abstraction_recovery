@@ -47,12 +47,14 @@ KIND_TARGET = {
     "binaryheap": "BinaryHeap",
     "btreemap": "BTreeMap",
     "btreeset": "BTreeSet",
+    "bytebuf": "Vec<u8>",
 }
 
 #: shared across backends; bump when the survey wording changes. v5:
 #: principle-based (Ownership / Contract / Gap) + field-sync, now the single
-#: shared identify prompt for both the claude and llm backends.
-IDENTIFY_VERSION = 5
+#: shared identify prompt for both the claude and llm backends. v6: also
+#: recognize a growable char/byte buffer / string builder -> Vec<u8>.
+IDENTIFY_VERSION = 6
 
 # The survey prompt is backend-independent -- both the agentic (claude) and the
 # single-prompt (llm) backends use it verbatim. It is deliberately NOT "when
@@ -78,10 +80,17 @@ standard-library collection could replace WITHOUT changing the crate's
   - priority queue / binary heap                     -> binaryheap (BinaryHeap)
   - ordered / balanced-BST map (AVL, red-black, ...) -> btreemap   (BTreeMap)
   - ordered / balanced-BST set                       -> btreeset   (BTreeSet)
+  - growable char / byte buffer, string builder      -> bytebuf    (Vec<u8>)
+
+The last one: a hand-rolled `char *`/`uint8_t *` buffer with a length and a
+capacity, grown by `realloc` and written via `strcpy`/`memcpy`/`sprintf`
+(a "string builder" / dynamic byte buffer) recovers to `Vec<u8>` -- prefer
+`Vec<u8>` over `String` since the `extern "C"` API traffics in raw `char *` and
+NUL-terminated bytes, which `String`'s UTF-8 invariant makes awkward.
 
 A plain array / stack / queue / deque / hash table / hash set / priority queue
-/ ordered map / ordered set with a normal push/pop/get/insert-style API IS a
-good candidate -- REPORT it. Recovering it is the whole point, and a later
+/ ordered map / ordered set / byte buffer with a normal
+push/pop/get/insert/append-style API IS a good candidate -- REPORT it. Recovering it is the whole point, and a later
 verification step checks correctness, so you do NOT need to be certain the swap
 is perfect.
 
@@ -131,7 +140,7 @@ and let verification decide.
 Output ONLY a JSON array (no prose). Each item:
 {{"file": "<path relative to crate root>",
   "function": "<a representative fn of the structure, or its core type's ctor>",
-  "kind": "<vec|vecdeque|hashmap|hashset|binaryheap|btreemap|btreeset>",
+  "kind": "<vec|vecdeque|hashmap|hashset|binaryheap|btreemap|btreeset|bytebuf>",
   "description": "<one line: what it is and where>"}}
 No suitable candidate -> []. At most {max} items.
 """
