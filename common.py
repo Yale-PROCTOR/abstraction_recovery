@@ -38,7 +38,9 @@ class Candidate:
     description: str
 
 
-#: candidate ``kind`` -> the Rust std collection the transform targets.
+#: candidate ``kind`` -> the Rust target the transform produces. Most map to a
+#: std collection; ``tagged_union`` maps to a data-carrying ``enum`` (a whole-type
+#: migration, not a one-field swap -- see ENUM_TRANSFORM_PROMPT).
 KIND_TARGET = {
     "vec": "Vec",
     "vecdeque": "VecDeque",
@@ -48,13 +50,20 @@ KIND_TARGET = {
     "btreemap": "BTreeMap",
     "btreeset": "BTreeSet",
     "bytebuf": "Vec<u8>",
+    "tagged_union": "enum",
 }
+
+#: kinds whose recovery is a whole-crate, multi-file type migration (not a
+#: one-field container swap). These require an agentic backend; the single-shot
+#: ``llm`` backend declines them.
+WHOLE_CRATE_KINDS = frozenset({"tagged_union"})
 
 #: shared across backends; bump when the survey wording changes. v5:
 #: principle-based (Ownership / Contract / Gap) + field-sync, now the single
 #: shared identify prompt for both the claude and llm backends. v6: also
-#: recognize a growable char/byte buffer / string builder -> Vec<u8>.
-IDENTIFY_VERSION = 6
+#: recognize a growable char/byte buffer / string builder -> Vec<u8>. v7: also
+#: recognize an INTERNAL tagged union (kind+payload) -> a data-carrying enum.
+IDENTIFY_VERSION = 7
 
 # The survey prompt is backend-independent -- both the agentic (claude) and the
 # single-prompt (llm) backends use it verbatim. It is deliberately NOT "when
@@ -69,7 +78,8 @@ translation), so it is raw, unsafe, C-idiom code -- and it often
 re-implements a well-known data structure by hand.
 
 Find the single best self-contained C-style data structure that a Rust
-standard-library collection could replace WITHOUT changing the crate's
+standard-library collection -- or, for a `kind`+payload tagged union, a
+data-carrying Rust `enum` -- could replace WITHOUT changing the crate's
 `extern "C"` public API. Recognize these patterns and the `kind` to report:
 
   - growable/dynamic array, manual stack (LIFO)      -> vec        (Vec)
@@ -81,12 +91,26 @@ standard-library collection could replace WITHOUT changing the crate's
   - ordered / balanced-BST map (AVL, red-black, ...) -> btreemap   (BTreeMap)
   - ordered / balanced-BST set                       -> btreeset   (BTreeSet)
   - growable char / byte buffer, string builder      -> bytebuf    (Vec<u8>)
+  - internal tagged union (`kind`/`type` + payload)  -> tagged_union (enum)
 
 The last one: a hand-rolled `char *`/`uint8_t *` buffer with a length and a
 capacity, grown by `realloc` and written via `strcpy`/`memcpy`/`sprintf`
 (a "string builder" / dynamic byte buffer) recovers to `Vec<u8>` -- prefer
 `Vec<u8>` over `String` since the `extern "C"` API traffics in raw `char *` and
 NUL-terminated bytes, which `String`'s UTF-8 invariant makes awkward.
+
+A TAGGED UNION (kind `tagged_union`) is a struct with an enum discriminant field
+(`kind`, `type`, `tag`, ...) plus payload fields (or a `union`), where code
+dispatches on the discriminant (`match x.kind`, `if x.kind == ...`) and different
+tag values use different payload. It recovers to a data-carrying Rust `enum` (one
+variant per tag, each carrying that tag's payload) + `match`. Typical examples:
+an AST / token / IR node (`NodeKind`/`TokenKind`), a type/value tag. Report it
+ONLY when the tagged type is INTERNAL -- observed just through program behavior,
+e.g. a node type inside an executable. DECLINE by CONTRACT (below) if the public
+API exposes the tag or payload: callers read `x->kind` / a payload field through
+the struct, or an `extern "C"`/`#[no_mangle]` function takes or returns the type
+by value or pointer. A Rust enum cannot preserve that fixed C struct layout, so a
+publicly-exposed tagged union is NOT recoverable.
 
 A plain array / stack / queue / deque / hash table / hash set / priority queue
 / ordered map / ordered set / byte buffer with a normal
@@ -139,10 +163,45 @@ and let verification decide.
 
 Output ONLY a JSON array (no prose). Each item:
 {{"file": "<path relative to crate root>",
-  "function": "<a representative fn of the structure, or its core type's ctor>",
-  "kind": "<vec|vecdeque|hashmap|hashset|binaryheap|btreemap|btreeset|bytebuf>",
+  "function": "<a representative fn of the structure, or its core type's ctor; for a tagged union, a constructor that sets the tag or the core type name>",
+  "kind": "<vec|vecdeque|hashmap|hashset|binaryheap|btreemap|btreeset|bytebuf|tagged_union>",
   "description": "<one line: what it is and where>"}}
 No suitable candidate -> []. At most {max} items.
+"""
+
+
+# Transform prompt for `tagged_union` -> `enum`. Unlike the container transform
+# (swap one field's backing, touch one file), this is a whole-crate type
+# migration, so it is agentic-only (the single-shot `llm` backend declines it).
+# The agentic backends (`claude`, `opencode`) use this verbatim.
+ENUM_TRANSFORM_PROMPT = """\
+In this Rust crate (C2Rust+CRAT output), replace the hand-rolled TAGGED UNION
+that `{function}` in `{file}` belongs to -- a struct with a `kind`/`type`
+discriminant field plus payload fields (or a `union`), dispatched on by
+`match`/`if` on that tag -- with a data-carrying Rust `enum`.
+
+Rules:
+- Define an `enum` with ONE variant per tag value, each carrying exactly the
+  payload that tag uses. The discriminant field and the now-per-variant payload
+  fields of the old struct go away.
+- Replace every constructor that sets the tag (e.g. `new_node(ND_ADD, ...)`) with
+  construction of the matching enum variant.
+- Replace every dispatch on the tag (`match x.kind {{ ... }}`, `if x.kind == ...`,
+  a C `switch`) with a `match` on the enum; each arm binds its variant's payload
+  by pattern instead of reading shared fields.
+- This is a WHOLE-CRATE change: edit EVERY file that constructs, reads, or
+  matches on this type -- not only `{file}`. Grep the crate for the type and its
+  discriminant to find them all.
+- Preserve the EXACT public API and observable behavior: every `extern "C"` /
+  `#[no_mangle]` function keeps its signature and linkage, and what the program
+  prints / returns is unchanged. The tagged type must stay INTERNAL; if a public
+  signature mentions it, keep a thin boundary conversion rather than exposing the
+  enum across `extern "C"`.
+- Prefer safe code: the enum + `match` should remove the raw-pointer / tag casts
+  the old dispatch used. Do NOT introduce new `unsafe` beyond the minimum the
+  `extern "C"` boundary already requires.
+- The crate MUST still compile. Run `cargo build` and fix any errors you
+  introduce before finishing.
 """
 
 

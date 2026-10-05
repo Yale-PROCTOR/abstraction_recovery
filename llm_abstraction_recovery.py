@@ -31,6 +31,7 @@ from common import (
     IDENTIFY_PROMPT,
     IDENTIFY_VERSION,
     KIND_TARGET,
+    WHOLE_CRATE_KINDS,
     BackendError,
     Candidate,
     candidates_from_json,
@@ -303,6 +304,12 @@ def transform_candidate(
     manifest: dict[str, Any],
     config: dict[str, Any],
 ) -> None:
+    if candidate.kind in WHOLE_CRATE_KINDS:
+        raise LlmError(
+            f"'{candidate.kind}' recovery is a whole-crate migration that the "
+            "single-shot llm backend cannot do; use an agentic backend "
+            "(opencode / claude)"
+        )
     target = KIND_TARGET.get(candidate.kind, "Vec")
     path = project / candidate.file
     if not path.is_file():

@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 
 from common import (
+    ENUM_TRANSFORM_PROMPT,
     IDENTIFY_PROMPT,
     IDENTIFY_VERSION,
     KIND_TARGET,
@@ -189,11 +190,16 @@ def transform_candidate(
     manifest: dict[str, Any],
     config: dict[str, Any],
 ) -> None:
-    target = KIND_TARGET.get(candidate.kind, "Vec")
     model = _model(config)
-    prompt = _TRANSFORM_PROMPT.format(
-        function=candidate.function, file=candidate.file, target=target
-    )
+    if candidate.kind == "tagged_union":
+        prompt = ENUM_TRANSFORM_PROMPT.format(
+            function=candidate.function, file=candidate.file
+        )
+    else:
+        target = KIND_TARGET.get(candidate.kind, "Vec")
+        prompt = _TRANSFORM_PROMPT.format(
+            function=candidate.function, file=candidate.file, target=target
+        )
     _run_opencode(prompt, project, model=model, timeout=900)
     _account("transform", model)
 
