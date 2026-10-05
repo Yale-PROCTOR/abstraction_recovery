@@ -1,0 +1,195 @@
+"""Shared, backend-independent pieces of the abstraction_recovery stage.
+
+The stage's identify/transform/repair work is done by a pluggable backend
+(``claude_abstraction_recovery`` today, a single-prompt ``llm_abstraction_recovery``
+next). This module holds what both backends and ``main`` need: the candidate
+model, the kind->collection map, the (shared) identify prompt, JSON extraction,
+and the cargo-build validation. Nothing here imports a backend or ``main``, so
+there are no import cycles.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+STAGE_ID = "abstraction_recovery"
+STAGE_VERSION = "0.1.0"
+SCHEMA_VERSION = 1
+
+
+class BackendError(RuntimeError):
+    """Base for a backend's own failures (a claude CLI crash, an LLM/API
+    error). ``run_stage`` catches this to fail open — a backend failure must
+    never leave partially-edited code behind."""
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """A C-idiom implementation worth replacing with a Rust abstraction."""
+
+    kind: str
+    file: str
+    function: str
+    description: str
+
+
+#: candidate ``kind`` -> the Rust std collection the transform targets.
+KIND_TARGET = {
+    "vec": "Vec",
+    "vecdeque": "VecDeque",
+    "hashmap": "HashMap",
+    "hashset": "HashSet",
+    "binaryheap": "BinaryHeap",
+    "btreemap": "BTreeMap",
+    "btreeset": "BTreeSet",
+    "bytebuf": "Vec<u8>",
+}
+
+#: shared across backends; bump when the survey wording changes. v5:
+#: principle-based (Ownership / Contract / Gap) + field-sync, now the single
+#: shared identify prompt for both the claude and llm backends. v6: also
+#: recognize a growable char/byte buffer / string builder -> Vec<u8>.
+IDENTIFY_VERSION = 6
+
+# The survey prompt is backend-independent -- both the agentic (claude) and the
+# single-prompt (llm) backends use it verbatim. It is deliberately NOT "when
+# unsure, skip": a single-shot call burns no turn budget and the pipeline gate
+# rejects any recovery that regresses the vectors, so the right posture is
+# "attempt clean textbook recoveries, decline only on a specific disqualifier".
+# The three disqualifiers (Ownership / Contract / Gap) come from the B03
+# benchmark report's root-cause taxonomy, stated case-agnostically.
+IDENTIFY_PROMPT = """\
+This Rust crate was produced by C2Rust + CRAT (automatic C->Rust
+translation), so it is raw, unsafe, C-idiom code -- and it often
+re-implements a well-known data structure by hand.
+
+Find the single best self-contained C-style data structure that a Rust
+standard-library collection could replace WITHOUT changing the crate's
+`extern "C"` public API. Recognize these patterns and the `kind` to report:
+
+  - growable/dynamic array, manual stack (LIFO)      -> vec        (Vec)
+  - queue, deque, ring / circular buffer             -> vecdeque   (VecDeque)
+  - singly / doubly linked list                      -> vec  or  vecdeque
+  - hash table / hash map                            -> hashmap    (HashMap)
+  - hash set                                         -> hashset    (HashSet)
+  - priority queue / binary heap                     -> binaryheap (BinaryHeap)
+  - ordered / balanced-BST map (AVL, red-black, ...) -> btreemap   (BTreeMap)
+  - ordered / balanced-BST set                       -> btreeset   (BTreeSet)
+  - growable char / byte buffer, string builder      -> bytebuf    (Vec<u8>)
+
+The last one: a hand-rolled `char *`/`uint8_t *` buffer with a length and a
+capacity, grown by `realloc` and written via `strcpy`/`memcpy`/`sprintf`
+(a "string builder" / dynamic byte buffer) recovers to `Vec<u8>` -- prefer
+`Vec<u8>` over `String` since the `extern "C"` API traffics in raw `char *` and
+NUL-terminated bytes, which `String`'s UTF-8 invariant makes awkward.
+
+A plain array / stack / queue / deque / hash table / hash set / priority queue
+/ ordered map / ordered set / byte buffer with a normal
+push/pop/get/insert/append-style API IS a good candidate -- REPORT it. Recovering it is the whole point, and a later
+verification step checks correctness, so you do NOT need to be certain the swap
+is perfect.
+
+A public struct FIELD that exposes the backing pointer or capacity (e.g.
+`data: *mut T`, `alloced`) is NOT a reason to decline: keep the field and sync
+it to the new collection after each change --
+`(*p).data = v.as_mut_ptr(); (*p).alloced = v.capacity() as _;`. A `Vec` holds
+its elements contiguously in logical order, so a dynamic array or stack
+recovers cleanly this way.
+
+Before reporting, apply three tests -- DECLINE (report nothing) if any clearly
+fails:
+
+  1. OWNERSHIP -- does the structure ALLOCATE and OWN its nodes/elements? A
+     normal tree, heap, list, or map that allocates its own nodes internally is
+     FINE -- report it (a balanced BST -> `BTreeMap`/`BTreeSet`, a heap ->
+     `BinaryHeap`). Being self-referential (nodes with next/prev/child pointers)
+     is NOT a disqualifier when the structure allocates and owns those nodes.
+     Decline ONLY when it owns NOTHING: a genuinely INTRUSIVE structure (the
+     link fields live in the CALLER's payload type and the structure allocates
+     nothing -- nodes reached by `container_of` from a member offset), an
+     allocator / memory pool / arena that hands back interior pointers into
+     memory it manages, or a function that returns the caller's own node/
+     address. A std collection owns and hides its storage, so only the
+     owns-nothing case is impossible.
+
+  2. CONTRACT -- does the public API's OBSERVABLE output pin the exact C
+     representation or a non-standard policy? Decline if it publishes the raw
+     backing array (a `*_get_buffer` / `*_raw` / `*_data` accessor, stale
+     capacity-sized slots included); if callers navigate internal NODES
+     (returns `*mut Node`, steps `list_next` / `->next`, inserts relative to a
+     node); if callers observe the internal ORDER of an implementation-ordered
+     store (a binary-heap array, a ring buffer's physical / wrapped slots); if
+     an iterator re-emits internal nodes; or if outputs encode non-standard
+     behavior (e.g. non-FIFO). A std collection lays memory out and orders
+     elements its own way.
+
+  3. GAP -- is there actually something to recover? Decline a Bloom filter or a
+     plain bit-table-over-integers (already idiomatic Rust), or any structure
+     whose defining behavior no std collection provides.
+
+Do NOT decline merely because a field exposes a pointer/capacity you can sync,
+because you are unsure whether the layout is tested, or because the code is
+unsafe C-idiom. If no disqualifier clearly applies, REPORT the best candidate
+and let verification decide.
+
+Output ONLY a JSON array (no prose). Each item:
+{{"file": "<path relative to crate root>",
+  "function": "<a representative fn of the structure, or its core type's ctor>",
+  "kind": "<vec|vecdeque|hashmap|hashset|binaryheap|btreemap|btreeset|bytebuf>",
+  "description": "<one line: what it is and where>"}}
+No suitable candidate -> []. At most {max} items.
+"""
+
+
+def extract_json_array(text: str) -> list[dict[str, Any]]:
+    """Pull the first JSON array out of a model reply (tolerates fences)."""
+    text = text.strip()
+    fence = re.search(r"```(?:json)?\s*(\[.*?\])\s*```", text, re.DOTALL)
+    if fence:
+        text = fence.group(1)
+    start = text.find("[")
+    end = text.rfind("]")
+    if start == -1 or end == -1 or end < start:
+        return []
+    try:
+        data = json.loads(text[start : end + 1])
+    except json.JSONDecodeError:
+        return []
+    return data if isinstance(data, list) else []
+
+
+def candidates_from_json(text: str, limit: int) -> list[Candidate]:
+    """Parse a model reply into at most ``limit`` well-formed Candidates."""
+    out: list[Candidate] = []
+    for item in extract_json_array(text)[:limit]:
+        if isinstance(item, dict) and item.get("file") and item.get("function"):
+            out.append(
+                Candidate(
+                    kind=str(item.get("kind", "vec")),
+                    file=str(item["file"]),
+                    function=str(item["function"]),
+                    description=str(item.get("description", "")),
+                )
+            )
+    return out
+
+
+def validate(project: Path) -> tuple[bool, str]:
+    """Minimal internal check: the transformed crate must compile.
+
+    Authoritative correctness (test vectors) is checked at the pipeline level
+    by the orchestrator's per-stage vector verification."""
+    build = subprocess.run(
+        ["cargo", "build", "--release"],
+        cwd=project,
+        capture_output=True,
+        text=True,
+    )
+    if build.returncode != 0:
+        return False, f"build failed:\n{build.stderr[-3000:]}"
+    return True, ""

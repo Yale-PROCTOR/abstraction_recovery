@@ -30,8 +30,16 @@ stage:
 1. **Identify** — runs `claude` (read-only) to survey the crate for a
    minimal set of well-contained hand-written data structures (from the
    table above) that a Rust std collection could replace without changing
-   the crate's `extern "C"` API. Each candidate carries the target `kind`
-   (`vec`, `vecdeque`, `hashmap`, …). Returns a JSON candidate list.
+   the crate's `extern "C"` API. It is a **strict judge** and rejects a
+   candidate when the swap wouldn't be clean: no faithful std match (Bloom
+   filter, memory pool/arena, intrusive/self-referential structure); an API
+   that hands out **pointers into internal nodes** (`*mut Node`, `->next`)
+   or **exposes the raw backing store** (a `get_buffer`/`*_raw` accessor, or
+   an opaque type with only `struct_size` + a thin op set — the harness then
+   reads its exact buffer/indices/capacity, which a std collection lays out
+   differently); or a structure spread across several files. Each surviving
+   candidate carries the target `kind` (`vec`, `vecdeque`, `hashmap`, …).
+   Returns a JSON candidate list (`[]` when nothing qualifies).
 2. **Transform** — for each candidate, runs `claude` (may edit files and
    run `cargo`) to back the structure with its target collection
    (`Vec`/`VecDeque`/`HashMap`/…), **preserving the exact signatures and
@@ -66,14 +74,37 @@ Produces `rust_project`. Self-reports `models`, `usage`, and `prompts`.
 
 | key | default | meaning |
 |---|---|---|
+| `backend` | `"claude"` | identify/transform/repair engine: `claude` \| `llm` |
 | `max_candidates` | `1` | max data structures to attempt (minimal) |
-| `max_repair_iterations` | `3` | LLM repair attempts per candidate |
+| `max_repair_iterations` | `3` | repair attempts per candidate |
 | `on_give_up` | `"skip"` | `skip` = fail-open (forward input) \| `fail` |
+
+## Implementation
+
+`main.py` owns only the backend-independent orchestration (fail-open, the
+copy → transform → validate → repair loop, the output envelope) and dispatches
+to a **backend** chosen by `config.backend`:
+
+- **`claude`** (default) — `claude_abstraction_recovery.py`, the Claude Code
+  agentic CLI. The agent edits files and runs cargo itself.
+- **`llm`** — `llm_abstraction_recovery.py`, a single-prompt **OpenAI/GPT**
+  loop: identify in one call, transform/repair as file-scoped single-shot
+  calls driven by the shared cargo-build loop. Self-contained (stdlib
+  `urllib`, no SDK). Because the model only sees the one file you hand it, it
+  can't wander into tests, exhaust a turn budget, or edit unrelated files.
+  Config: `llm_model` (or `OPENAI_MODEL` env, default `gpt-4o`),
+  `llm_temperature` (optional), `llm_seed` (optional, best-effort
+  reproducibility). Note: reasoning models such as `gpt-5.6` pin
+  `temperature=1` and don't honor `seed` deterministically — rely on the
+  pipeline gate, not the prompt, to keep borderline recoveries safe.
+
+Shared, backend-independent pieces (candidate model, kind→collection map, the
+identify prompt, `cargo build` validation) live in `common.py`.
 
 ## Requirements
 
-- `claude` (Claude Code CLI) on `PATH`, and `ANTHROPIC_API_KEY` in the
-  environment.
+- The `claude` backend needs `claude` (Claude Code CLI) on `PATH` and
+  `ANTHROPIC_API_KEY`. The `llm` backend needs an API key for its provider.
 
 ## Sandbox
 
