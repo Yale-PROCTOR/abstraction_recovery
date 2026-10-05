@@ -113,7 +113,7 @@ _PROMPTS: list[dict[str, Any]] = []
 _TURNS: dict[str, int] = {"n": 0}
 # Prompt versions (bump when a prompt changes). identify shared via common
 # (v3). transform v3: change ONLY the data structure's definition + usage.
-_PROMPT_VERSION = {"identify": IDENTIFY_VERSION, "transform": 3, "repair": 2}
+_PROMPT_VERSION = {"identify": IDENTIFY_VERSION, "transform": 4, "repair": 2}
 
 
 def _account(kind: str, prompt: str, result: dict[str, Any]) -> str:
@@ -159,6 +159,11 @@ Rules:
 - Back the structure with `{target}` and express its operations through
   that collection's API; remove the now-dead hand-rolled allocation /
   linking / hashing / balancing code it subsumes.
+- Do NOT introduce new `unsafe`. The only permitted unsafe is the minimum
+  required at the `extern "C"` boundary itself; express the collection's
+  operations through its SAFE std API. Do not retain raw pointers
+  (`*mut`/`*const`), `Box::into_raw`/`from_raw`, or `malloc`/`free` for
+  data the collection now owns.
 - Change ONLY this data structure: its type/definition and the code that
   reads or writes it. Do NOT modify any other code, and do NOT "improve"
   unrelated lines even if they look unidiomatic or unsafe -- leave the rest

@@ -58,7 +58,12 @@ _USAGE: dict[str, Any] = {
 }
 _MODELS: dict[str, str] = {}
 _PROMPTS: list[dict[str, Any]] = []
-_PROMPT_VERSION = {"identify": IDENTIFY_VERSION, "transform": 1, "repair": 1}
+_PROMPT_VERSION = {
+    "identify": IDENTIFY_VERSION,
+    "transform": 2,
+    "repair": 1,
+    "refine": 1,
+}
 
 
 def tail() -> dict[str, Any]:
@@ -183,6 +188,11 @@ Rules:
 - Back the structure with `{target}` and express its operations through that
   collection's API; remove the now-dead hand-rolled allocation / linking /
   hashing / balancing code it subsumes.
+- Do NOT introduce new `unsafe`. The only permitted unsafe is the minimum
+  required at the `extern "C"` boundary itself; express the collection's
+  operations through its SAFE std API. Do not retain raw pointers
+  (`*mut`/`*const`), `Box::into_raw`/`from_raw`, or `malloc`/`free` for data
+  the collection now owns.
 - Change ONLY this data structure: its type/definition and the code that reads
   or writes it. Do NOT modify unrelated code, and do NOT "improve" unrelated
   lines even if they look unidiomatic or unsafe.
@@ -212,6 +222,27 @@ Current contents of `{file}`:
 Fix ONLY what is needed so the crate compiles, keeping the std-collection
 rewrite and the original `extern "C"` signatures. Output the COMPLETE fixed
 contents of `{file}` and NOTHING else.
+"""
+
+_REFINE_SYS = _TRANSFORM_SYS
+
+_REFINE_USER = """\
+Your rewrite of `{file}` (replacing a data structure with `{target}`) compiles,
+but a static-analysis pass found avoidable, non-idiomatic residue:
+
+{critique}
+
+Current contents of `{file}`:
+```rust
+{content}
+```
+
+Address every point above WITHOUT changing observable behavior or any
+`extern "C"` / `#[no_mangle]` signature (keep those byte-for-byte). Keep the
+std-collection rewrite; drive the flagged unsafe / raw-pointer / C-allocation
+residue toward zero by expressing the structure through the safe `{target}` API.
+The crate MUST still compile. Output the COMPLETE rewritten contents of `{file}`
+and NOTHING else.
 """
 
 
@@ -309,6 +340,32 @@ def repair_candidate(
             content=content,
         ),
         kind="repair",
+        config=config,
+        timeout=600,
+    )
+    path.write_text(_extract_code(reply) + "\n", encoding="utf-8")
+
+
+def refine_candidate(
+    project: Path, candidate: Candidate, critique: str, config: dict[str, Any]
+) -> None:
+    """Quality refine: a critique-driven rewrite of a compiling-but-non-idiomatic
+    transform, to drive residual unsafe / facade residue down. Distinct from
+    ``repair_candidate`` (whose prompt is about a build failure)."""
+    target = KIND_TARGET.get(candidate.kind, "Vec")
+    path = project / candidate.file
+    if not path.is_file():
+        raise LlmError(f"candidate file not found: {candidate.file}")
+    content = path.read_text(encoding="utf-8", errors="replace")
+    reply = _chat(
+        _REFINE_SYS,
+        _REFINE_USER.format(
+            file=candidate.file,
+            target=target,
+            critique=critique[-4000:],
+            content=content,
+        ),
+        kind="refine",
         config=config,
         timeout=600,
     )

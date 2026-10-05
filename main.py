@@ -30,6 +30,7 @@ import tomllib
 from pathlib import Path
 from typing import Any
 
+import quality
 from common import (
     SCHEMA_VERSION,
     STAGE_ID,
@@ -51,6 +52,45 @@ def _backend(name: str):
             import claude_abstraction_recovery as mod
         _BACKENDS[name] = mod
     return _BACKENDS[name]
+
+
+def _refine_loop(
+    backend: Any, src: Path, dst: Path, candidate: Candidate, config: dict[str, Any]
+) -> None:
+    """Self-diagnostic quality descent (opt-in via ``quality_gate``): while the
+    symbolic panel flags avoidable unsafe / facade residue in the just-recovered
+    file, re-prompt the backend with a critique and re-validate. Fail-open: a
+    refine that errors or breaks the build reverts to the last building version
+    and stops, so the descent can never sink a valid recovery."""
+    max_q = int(config.get("max_quality_iterations", 2))
+    threshold = config.get("residual_threshold")
+    scope = config.get("quality_scope", "touched")
+    target_file = dst / candidate.file
+    refine = getattr(backend, "refine_candidate", None) or backend.repair_candidate
+    for _ in range(max_q):
+        report = quality.assess(src, dst, candidate.file, scope=scope)
+        if not report.needs_repair(residual_threshold=threshold):
+            break
+        critique = report.render_critique()
+        if not critique:
+            break
+        snapshot = (
+            target_file.read_text(encoding="utf-8", errors="replace")
+            if target_file.is_file()
+            else None
+        )
+        try:
+            refine(dst, candidate, critique, config)
+        except BackendError:
+            if snapshot is not None:
+                target_file.write_text(snapshot, encoding="utf-8")
+            break
+        ok, _detail = validate(dst)
+        if not ok:
+            # the refine broke the build -> restore the last building version
+            if snapshot is not None:
+                target_file.write_text(snapshot, encoding="utf-8")
+            break
 
 
 def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
@@ -97,6 +137,8 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                 attempts += 1
             if ok:
                 applied.append({"kind": candidate.kind, "function": candidate.function})
+                if config.get("quality_gate"):
+                    _refine_loop(backend, src, dst, candidate, config)
     except BackendError as exc:
         # The backend crashed or ran out of budget (claude max_turns, an LLM/API
         # error, a bad reply). Treat it as a give-up: fall through to the give-up
@@ -135,13 +177,27 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
             "error": None,
         }
 
+    # Non-gating quality panel (best-effort; no-op if the tools aren't built).
+    metrics: dict[str, Any] = {"candidates": len(candidates), "applied": len(applied)}
+    metadata: dict[str, Any] = {
+        "abstractions_applied": applied,
+        **backend.extra_metadata(),
+    }
+    try:
+        panel = quality.assess(src, dst, scope=config.get("quality_scope", "touched"))
+        if panel.available:
+            metrics["residual_unsafe"] = panel.residual_unsafe
+            metadata["recovery_quality"] = panel.to_dict()
+    except Exception:
+        pass
+
     return {
         **base,
         **backend.tail(),
         "status": "success",
         "outputs": {"rust_project": str(dst), "rule_set": None},
-        "metrics": {"candidates": len(candidates), "applied": len(applied)},
-        "metadata": {"abstractions_applied": applied, **backend.extra_metadata()},
+        "metrics": metrics,
+        "metadata": metadata,
         "error": None,
     }
 

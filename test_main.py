@@ -86,3 +86,123 @@ def test_success_keeps_output(tmp_path, monkeypatch):
     assert out["status"] == "success"
     assert dst.exists()
     assert out["outputs"]["rust_project"] == str(dst)
+
+
+# --- quality-descent loop (M3) + panel attach (M2) ---------------------------
+
+import quality  # noqa: E402
+
+
+def _dirty() -> "quality.QualityReport":
+    return quality.QualityReport(
+        available=True,
+        facade_signal=5,
+        per_file=[{"file": "src/lib.rs", "malloc_free": 5, "raw_ptr_fields": 0}],
+    )
+
+
+def _clean() -> "quality.QualityReport":
+    return quality.QualityReport(available=True)
+
+
+def _seq(reports):
+    it = iter(reports)
+
+    def fake(src, dst, candidate_file=None, **kw):
+        try:
+            return next(it)
+        except StopIteration:
+            return reports[-1]
+
+    return fake
+
+
+def _stub_ok_transform(monkeypatch):
+    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
+    monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+
+
+def test_quality_gate_off_by_default_no_refine(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    _stub_ok_transform(monkeypatch)
+    monkeypatch.setattr(quality, "assess", lambda *a, **k: _dirty())
+    calls = []
+    monkeypatch.setattr(
+        claude, "refine_candidate", lambda *a, **k: calls.append(1), raising=False
+    )
+    out = main.run_stage(_envelope(src, dst))  # no quality_gate
+    assert out["status"] == "success"
+    assert calls == []  # descent not triggered
+
+
+def test_quality_gate_refines_then_stops_when_clean(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    _stub_ok_transform(monkeypatch)
+    monkeypatch.setattr(quality, "assess", _seq([_dirty(), _clean(), _clean()]))
+    calls = []
+    monkeypatch.setattr(
+        claude, "refine_candidate", lambda *a, **k: calls.append(1), raising=False
+    )
+    out = main.run_stage(_envelope(src, dst, {"quality_gate": True}))
+    assert out["status"] == "success"
+    assert len(calls) == 1  # refined once; next assess was clean
+
+
+def test_quality_gate_stops_at_max_iterations(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    _stub_ok_transform(monkeypatch)
+    monkeypatch.setattr(quality, "assess", lambda *a, **k: _dirty())  # never clean
+    calls = []
+    monkeypatch.setattr(
+        claude, "refine_candidate", lambda *a, **k: calls.append(1), raising=False
+    )
+    out = main.run_stage(
+        _envelope(src, dst, {"quality_gate": True, "max_quality_iterations": 3})
+    )
+    assert out["status"] == "success"
+    assert len(calls) == 3  # capped
+
+
+def test_refine_build_break_reverts_to_last_building_version(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    cand = main.Candidate(kind="vec", file="src/lib.rs", function="f", description="d")
+    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [cand])
+    monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(quality, "assess", lambda *a, **k: _dirty())
+
+    # validate: True on the main-loop build (1), False right after refine (2),
+    # True again on the final re-validate (3).
+    n = {"i": 0}
+
+    def fake_validate(p):
+        n["i"] += 1
+        return (n["i"] != 2, "" if n["i"] != 2 else "build failed")
+
+    monkeypatch.setattr(main, "validate", fake_validate)
+
+    def bad_refine(project, candidate, critique, config):
+        (project / candidate.file).write_text("BROKEN\n", encoding="utf-8")
+
+    monkeypatch.setattr(claude, "refine_candidate", bad_refine, raising=False)
+
+    out = main.run_stage(_envelope(src, dst, {"quality_gate": True}))
+    assert out["status"] == "success"
+    # the build-breaking refine was reverted -> the last building version stands.
+    assert (dst / "src" / "lib.rs").read_text(encoding="utf-8") == "// input\n"
+
+
+def test_quality_panel_attached_on_success(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    _stub_ok_transform(monkeypatch)
+    panel = quality.QualityReport(
+        available=True,
+        residual_unsafe=24,
+        net_unsafe=-42,
+        facade_signal=6,
+        touched_files=["src/binary_heap.rs"],
+    )
+    monkeypatch.setattr(quality, "assess", lambda *a, **k: panel)
+    out = main.run_stage(_envelope(src, dst))
+    assert out["metrics"]["residual_unsafe"] == 24
+    assert out["metadata"]["recovery_quality"]["facade_signal"] == 6
