@@ -48,6 +48,8 @@ def _backend(name: str):
     if name not in _BACKENDS:
         if name == "llm":
             import llm_abstraction_recovery as mod
+        elif name == "opencode":
+            import opencode_abstraction_recovery as mod
         else:
             import claude_abstraction_recovery as mod
         _BACKENDS[name] = mod
@@ -125,7 +127,11 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
 
         if dst.exists():
             shutil.rmtree(dst)
-        shutil.copytree(src, dst)
+        # symlinks=True: copy symlinks as-is rather than following them. The
+        # test_generation stage leaves a `translated_rust -> .` self-alias in its
+        # output; following it recurses forever (ELOOP). discipline_repair's copy
+        # already guards against this; mirror that tolerance here.
+        shutil.copytree(src, dst, symlinks=True)
 
         for candidate in candidates:
             backend.transform_candidate(dst, candidate, manifest, config)
