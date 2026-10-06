@@ -62,8 +62,11 @@ WHOLE_CRATE_KINDS = frozenset({"tagged_union"})
 #: principle-based (Ownership / Contract / Gap) + field-sync, now the single
 #: shared identify prompt for both the claude and llm backends. v6: also
 #: recognize a growable char/byte buffer / string builder -> Vec<u8>. v7: also
-#: recognize an INTERNAL tagged union (kind+payload) -> a data-carrying enum.
-IDENTIFY_VERSION = 7
+#: recognize an INTERNAL tagged union (kind+payload) -> a data-carrying enum. v8:
+#: tagged-union viability judged by extern "C" exposure, not C2Rust's blanket
+#: `pub`; name the "fat struct" AST/IR node idiom explicitly. v9: report EVERY
+#: distinct recoverable structure (container AND tagged union), not a single pick.
+IDENTIFY_VERSION = 9
 
 # The survey prompt is backend-independent -- both the agentic (claude) and the
 # single-prompt (llm) backends use it verbatim. It is deliberately NOT "when
@@ -77,7 +80,7 @@ This Rust crate was produced by C2Rust + CRAT (automatic C->Rust
 translation), so it is raw, unsafe, C-idiom code -- and it often
 re-implements a well-known data structure by hand.
 
-Find the single best self-contained C-style data structure that a Rust
+Find every distinct self-contained C-style data structure that a Rust
 standard-library collection -- or, for a `kind`+payload tagged union, a
 data-carrying Rust `enum` -- could replace WITHOUT changing the crate's
 `extern "C"` public API. Recognize these patterns and the `kind` to report:
@@ -100,17 +103,23 @@ capacity, grown by `realloc` and written via `strcpy`/`memcpy`/`sprintf`
 NUL-terminated bytes, which `String`'s UTF-8 invariant makes awkward.
 
 A TAGGED UNION (kind `tagged_union`) is a struct with an enum discriminant field
-(`kind`, `type`, `tag`, ...) plus payload fields (or a `union`), where code
-dispatches on the discriminant (`match x.kind`, `if x.kind == ...`) and different
-tag values use different payload. It recovers to a data-carrying Rust `enum` (one
-variant per tag, each carrying that tag's payload) + `match`. Typical examples:
-an AST / token / IR node (`NodeKind`/`TokenKind`), a type/value tag. Report it
-ONLY when the tagged type is INTERNAL -- observed just through program behavior,
-e.g. a node type inside an executable. DECLINE by CONTRACT (below) if the public
-API exposes the tag or payload: callers read `x->kind` / a payload field through
-the struct, or an `extern "C"`/`#[no_mangle]` function takes or returns the type
-by value or pointer. A Rust enum cannot preserve that fixed C struct layout, so a
-publicly-exposed tagged union is NOT recoverable.
+(`kind`, `type`, `tag`, ...) plus payload, dispatched on by `match x.kind` /
+`if x.kind == ...` / a C `switch`, where different tag values use different
+payload. This INCLUDES the common "fat struct" node idiom -- ONE struct with a
+discriminant and MANY fields where each tag uses only a subset (a hand-written
+AST / IR / token node, e.g. a `NodeKind` + `Node {{ kind, lhs, rhs, val, ... }}`)
+-- not only an explicit C `union`. It recovers to a data-carrying Rust `enum`
+(one variant per tag, carrying that tag's payload) + `match`.
+
+Viability for a tagged union is judged ONLY by `extern "C"` exposure, NOT by
+`pub`. C2Rust marks EVERY field and function `pub`, so `pub` is NOT a public
+contract here and is NOT a reason to decline. Report the tagged union when it is
+INTERNAL: no `extern "C"` / `#[no_mangle]` function takes or returns the type (by
+value or pointer) in its signature. That is the normal case for an AST / IR /
+token node in an executable -- the program is observed only through what it
+prints, so the node type is free to change. DECLINE only if an `extern "C"` /
+`#[no_mangle]` signature actually exposes the type, since a Rust enum cannot
+preserve the fixed C struct layout a C caller would depend on.
 
 A plain array / stack / queue / deque / hash table / hash set / priority queue
 / ordered map / ordered set / byte buffer with a normal
@@ -158,8 +167,10 @@ fails:
 
 Do NOT decline merely because a field exposes a pointer/capacity you can sync,
 because you are unsure whether the layout is tested, or because the code is
-unsafe C-idiom. If no disqualifier clearly applies, REPORT the best candidate
-and let verification decide.
+unsafe C-idiom. If no disqualifier clearly applies, REPORT it. List EACH distinct
+recoverable structure you find (by kind / by type), best first -- do NOT collapse
+to a single pick when several qualify (a container and a tagged union can both be
+reported); verification decides each independently.
 
 Output ONLY a JSON array (no prose). Each item:
 {{"file": "<path relative to crate root>",
