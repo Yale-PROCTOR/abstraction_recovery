@@ -276,70 +276,86 @@ def validate(project: Path) -> tuple[bool, str]:
     return True, ""
 
 
-#: the symbolic fat-struct tagged-union detector (parent-repo tool), shelled by
-#: path like quality.py shells the metrics tools.
-_TAGGED_UNION_FINDER = (
-    Path(__file__).resolve().parent.parent.parent
-    / "tools"
-    / "tagged_union_finder"
-    / "target"
-    / "release"
-    / "tagged_union_finder"
-)
+#: parent-repo symbolic finders, shelled by path like quality.py shells the
+#: metrics tools.
+_TOOLS_DIR = Path(__file__).resolve().parent.parent.parent / "tools"
 
 
-def find_tagged_unions(project: Path, limit: int = 1, min_variants: int = 3) -> list[Candidate]:
-    """Symbolic (syn) detection of "fat struct" tagged unions, ranked by impact.
-
-    An LLM identify scan reliably misses the large AST/IR node in a big crate
-    (out-ranked by easy containers); this finds it deterministically. Returns the
-    top ``limit`` as ``tagged_union`` Candidates. Fail-open: an empty list if the
-    tool is not built or errors -- the backend's own candidates still stand."""
-    if not _TAGGED_UNION_FINDER.is_file():
-        # build on demand (stable rust), like recovery_quality builds its tool;
-        # fail-open if the source isn't present or the build fails.
-        tool_dir = _TAGGED_UNION_FINDER.parent.parent.parent
-        if not (tool_dir / "Cargo.toml").is_file():
-            return []
-        try:
-            subprocess.run(
-                ["cargo", "build", "--release"],
-                cwd=str(tool_dir),
-                capture_output=True,
-                text=True,
-                timeout=900,
-            )
-        except (subprocess.SubprocessError, OSError):
-            return []
-        if not _TAGGED_UNION_FINDER.is_file():
-            return []
+def _finder_bin(name: str) -> Path | None:
+    """Path to a built ``tools/<name>`` binary, building it on demand (stable
+    rust). Fail-open: None if the source is absent or the build fails."""
+    binp = _TOOLS_DIR / name / "target" / "release" / name
+    if binp.is_file():
+        return binp
+    tool_dir = _TOOLS_DIR / name
+    if not (tool_dir / "Cargo.toml").is_file():
+        return None
     try:
-        proc = subprocess.run(
-            [str(_TAGGED_UNION_FINDER), "--crate", str(project),
-             "--min-variants", str(min_variants)],
+        subprocess.run(
+            ["cargo", "build", "--release"],
+            cwd=str(tool_dir),
             capture_output=True,
             text=True,
-            timeout=120,
+            timeout=900,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return binp if binp.is_file() else None
+
+
+def _run_finder(name: str, args: list[str], timeout_s: int = 120) -> list[dict[str, Any]]:
+    binp = _finder_bin(name)
+    if binp is None:
+        return []
+    try:
+        proc = subprocess.run(
+            [str(binp), *args], capture_output=True, text=True, timeout=timeout_s
         )
         if proc.returncode != 0:
             return []
         data = json.loads(proc.stdout)
     except (subprocess.SubprocessError, json.JSONDecodeError, OSError):
         return []
+    return data if isinstance(data, list) else []
+
+
+def find_tagged_unions(project: Path, limit: int = 1, min_variants: int = 3) -> list[Candidate]:
+    """Symbolic tagged-union candidates an LLM identify scan reliably misses in a
+    big crate, from two deterministic finders:
+
+      - ``tagged_union_finder`` -- fat-struct unions (enum discriminant + typed
+        payload, e.g. an AST/IR node), impact-ranked;
+      - ``void_ptr_finder`` -- void*-based unions (``void*``+tag dispatch fns and
+        void* payload structs).
+
+    Returns up to ``limit`` ``tagged_union`` Candidates (fat-struct first, since
+    those are impact-ranked), deduped. Fail-open: empty if the tools are absent or
+    error -- the backend's own candidates still stand."""
     out: list[Candidate] = []
-    for item in data[:limit] if isinstance(data, list) else []:
-        if not item.get("file") or not item.get("type"):
-            continue
-        out.append(
-            Candidate(
-                kind="tagged_union",
-                file=str(item["file"]),
-                function=str(item["type"]),
-                description=(
-                    f"tagged union {item['type']} "
-                    f"({item.get('discriminant_enum', '?')}, "
-                    f"{item.get('variants', '?')} variants) -- symbolic"
-                ),
+    seen: set[tuple[str, str]] = set()
+
+    def add(file: str, func: str, desc: str) -> None:
+        if file and func and (file, func) not in seen:
+            seen.add((file, func))
+            out.append(
+                Candidate(kind="tagged_union", file=file, function=func, description=desc)
             )
+
+    for it in _run_finder(
+        "tagged_union_finder",
+        ["--crate", str(project), "--min-variants", str(min_variants)],
+    ):
+        add(
+            str(it.get("file", "")),
+            str(it.get("type", "")),
+            f"tagged union {it.get('type')} ({it.get('discriminant_enum', '?')}, "
+            f"{it.get('variants', '?')} variants) -- symbolic",
         )
-    return out
+    for it in _run_finder("void_ptr_finder", ["--crate", str(project)]):
+        if it.get("kind") == "tagged_union":
+            add(
+                str(it.get("file", "")),
+                str(it.get("target", "")),
+                f"void* {it.get('shape', 'union')} -> enum -- symbolic",
+            )
+    return out[:limit]
