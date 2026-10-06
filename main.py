@@ -37,6 +37,7 @@ from common import (
     STAGE_VERSION,
     BackendError,
     Candidate,
+    find_tagged_unions,
     validate,
 )
 
@@ -115,6 +116,18 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     give_up = ""
     try:
         candidates = backend.identify_candidates(src, manifest, config)
+        max_candidates = int(config.get("max_candidates", 1))
+        # Symbolic fat-struct tagged-union detection: the LLM scan reliably
+        # misses the large AST/IR node in a big crate, so merge in deterministic
+        # candidates it can't overlook. `tagged_union_first` prioritizes them
+        # (for an enum-focused run); off by default to preserve container runs.
+        if config.get("symbolic_tagged_union", True):
+            symbolic = find_tagged_unions(src, limit=max_candidates)
+            if symbolic:
+                seen = {(c.file, c.function) for c in symbolic}
+                llm = [c for c in candidates if (c.file, c.function) not in seen]
+                merged = symbolic + llm if config.get("tagged_union_first") else llm + symbolic
+                candidates = merged[:max_candidates]
         if not candidates:
             return {
                 **base,

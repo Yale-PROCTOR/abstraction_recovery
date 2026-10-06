@@ -82,3 +82,43 @@ def test_opencode_tagged_union_uses_enum_prompt(tmp_path, monkeypatch) -> None:
 def test_llm_declines_tagged_union(tmp_path) -> None:
     with pytest.raises(llm.LlmError):
         llm.transform_candidate(tmp_path, _cand("tagged_union"), {}, {})
+
+
+def _project(tmp_path):
+    src = tmp_path / "src_crate"
+    (src / "src").mkdir(parents=True)
+    (src / "proctor.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
+    (src / "Cargo.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
+    (src / "src" / "lib.rs").write_text("// in\n", encoding="utf-8")
+    return src, tmp_path / "out"
+
+
+def test_symbolic_tagged_union_merge(tmp_path, monkeypatch) -> None:
+    """The symbolic detector's tagged_union is prioritized with tagged_union_first,
+    and merely merged (behind the container) by default."""
+    import main
+
+    src, dst = _project(tmp_path)
+    container = Candidate(kind="vec", file="a.rs", function="f", description="c")
+    tu = Candidate(kind="tagged_union", file="codegen.rs", function="Node", description="tu")
+    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [container])
+    monkeypatch.setattr(main, "find_tagged_unions", lambda *a, **k: [tu])
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    done: list[str] = []
+    monkeypatch.setattr(
+        claude, "transform_candidate", lambda p, c, m, cfg: done.append(c.kind)
+    )
+
+    env = lambda cfg: {  # noqa: E731
+        "inputs": {"rust_project": str(src)},
+        "outputs": {"rust_project": str(dst)},
+        "config": cfg,
+    }
+
+    done.clear()
+    main.run_stage(env({"backend": "claude", "tagged_union_first": True, "max_candidates": 1}))
+    assert done == ["tagged_union"]  # the big AST wins when prioritized
+
+    done.clear()
+    main.run_stage(env({"backend": "claude", "max_candidates": 1}))
+    assert done == ["vec"]  # default: container first, tagged union capped out

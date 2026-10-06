@@ -66,7 +66,9 @@ WHOLE_CRATE_KINDS = frozenset({"tagged_union"})
 #: tagged-union viability judged by extern "C" exposure, not C2Rust's blanket
 #: `pub`; name the "fat struct" AST/IR node idiom explicitly. v9: report EVERY
 #: distinct recoverable structure (container AND tagged union), not a single pick.
-IDENTIFY_VERSION = 9
+#: v10: rank candidates by IMPACT/pervasiveness, not ease -- a crate-wide tagged
+#: union (AST/IR node) is highest-impact and must not be omitted for easy containers.
+IDENTIFY_VERSION = 10
 
 # The survey prompt is backend-independent -- both the agentic (claude) and the
 # single-prompt (llm) backends use it verbatim. It is deliberately NOT "when
@@ -168,9 +170,18 @@ fails:
 Do NOT decline merely because a field exposes a pointer/capacity you can sync,
 because you are unsure whether the layout is tested, or because the code is
 unsafe C-idiom. If no disqualifier clearly applies, REPORT it. List EACH distinct
-recoverable structure you find (by kind / by type), best first -- do NOT collapse
-to a single pick when several qualify (a container and a tagged union can both be
-reported); verification decides each independently.
+recoverable structure you find (by kind / by type); do NOT collapse to a single
+pick when several qualify (a container and a tagged union can both be reported);
+verification decides each independently.
+
+Order them by IMPACT, highest first -- and "impact" is NOT "easiest". A structure
+is higher-impact when it PERVADES the crate (its type is threaded through many
+functions / files) or when recovering it removes the most unsafe pointer code.
+A pervasive tagged union -- e.g. an AST / IR / token node matched on all over the
+crate -- is the HIGHEST-impact recovery there is, far above a small, self-contained
+container (a lone hash map, buffer, or list used in one place). Do NOT omit the
+pervasive structural recovery just because an easier, localized container also
+qualifies: rank the high-impact one first and still report the easy ones after.
 
 Output ONLY a JSON array (no prose). Each item:
 {{"file": "<path relative to crate root>",
@@ -263,3 +274,72 @@ def validate(project: Path) -> tuple[bool, str]:
     if build.returncode != 0:
         return False, f"build failed:\n{build.stderr[-3000:]}"
     return True, ""
+
+
+#: the symbolic fat-struct tagged-union detector (parent-repo tool), shelled by
+#: path like quality.py shells the metrics tools.
+_TAGGED_UNION_FINDER = (
+    Path(__file__).resolve().parent.parent.parent
+    / "tools"
+    / "tagged_union_finder"
+    / "target"
+    / "release"
+    / "tagged_union_finder"
+)
+
+
+def find_tagged_unions(project: Path, limit: int = 1, min_variants: int = 3) -> list[Candidate]:
+    """Symbolic (syn) detection of "fat struct" tagged unions, ranked by impact.
+
+    An LLM identify scan reliably misses the large AST/IR node in a big crate
+    (out-ranked by easy containers); this finds it deterministically. Returns the
+    top ``limit`` as ``tagged_union`` Candidates. Fail-open: an empty list if the
+    tool is not built or errors -- the backend's own candidates still stand."""
+    if not _TAGGED_UNION_FINDER.is_file():
+        # build on demand (stable rust), like recovery_quality builds its tool;
+        # fail-open if the source isn't present or the build fails.
+        tool_dir = _TAGGED_UNION_FINDER.parent.parent.parent
+        if not (tool_dir / "Cargo.toml").is_file():
+            return []
+        try:
+            subprocess.run(
+                ["cargo", "build", "--release"],
+                cwd=str(tool_dir),
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return []
+        if not _TAGGED_UNION_FINDER.is_file():
+            return []
+    try:
+        proc = subprocess.run(
+            [str(_TAGGED_UNION_FINDER), "--crate", str(project),
+             "--min-variants", str(min_variants)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        if proc.returncode != 0:
+            return []
+        data = json.loads(proc.stdout)
+    except (subprocess.SubprocessError, json.JSONDecodeError, OSError):
+        return []
+    out: list[Candidate] = []
+    for item in data[:limit] if isinstance(data, list) else []:
+        if not item.get("file") or not item.get("type"):
+            continue
+        out.append(
+            Candidate(
+                kind="tagged_union",
+                file=str(item["file"]),
+                function=str(item["type"]),
+                description=(
+                    f"tagged union {item['type']} "
+                    f"({item.get('discriminant_enum', '?')}, "
+                    f"{item.get('variants', '?')} variants) -- symbolic"
+                ),
+            )
+        )
+    return out
