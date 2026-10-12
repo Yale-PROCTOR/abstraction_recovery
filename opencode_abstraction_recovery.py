@@ -133,7 +133,9 @@ _USAGE: dict[str, Any] = {
     "calls": 0,
     "input_tokens": 0,
     "cached_input_tokens": 0,
+    "cached_write_tokens": 0,
     "output_tokens": 0,
+    "reasoning_tokens": 0,
     "cost_usd": 0.0,
 }
 _MODELS: dict[str, str] = {}  # model id -> provider
@@ -145,9 +147,15 @@ def _account_step(part: dict[str, Any]) -> None:
     """Fold one `step_finish` event's tokens/cost into the running totals."""
     tokens = part.get("tokens") or {}
     cache = tokens.get("cache") or {}
+    # Full billing-category split so a from-token cost recompute reconciles with
+    # cost_usd: fresh `input` + cache `write` bill at the input rate, cache
+    # `read` at the discounted cached rate, `output` + `reasoning` at the output
+    # rate. Mirrors the test-infrastructure opencode agent's token accounting.
     _USAGE["input_tokens"] += int(tokens.get("input", 0) or 0)
     _USAGE["cached_input_tokens"] += int(cache.get("read", 0) or 0)
+    _USAGE["cached_write_tokens"] += int(cache.get("write", 0) or 0)
     _USAGE["output_tokens"] += int(tokens.get("output", 0) or 0)
+    _USAGE["reasoning_tokens"] += int(tokens.get("reasoning", 0) or 0)
     _USAGE["cost_usd"] += float(part.get("cost", 0.0) or 0.0)
 
 
