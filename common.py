@@ -1,11 +1,16 @@
 """Shared, backend-independent pieces of the abstraction_recovery stage.
 
 The stage's identify/transform/repair work is done by a pluggable backend
-(``claude_abstraction_recovery`` today, a single-prompt ``llm_abstraction_recovery``
-next). This module holds what both backends and ``main`` need: the candidate
-model, the kind->collection map, the (shared) identify prompt, JSON extraction,
-and the cargo-build validation. Nothing here imports a backend or ``main``, so
-there are no import cycles.
+(``claude`` / ``opencode`` agentic, ``llm`` single-shot). This module holds what
+both backends and ``main`` need: the ``Candidate`` model, the kind->target map,
+the identify prompt, JSON extraction, cargo-build validation, and the symbolic
+finders.
+
+**Which abstractions to look for is modular.** Each recoverable family is an
+``abstractions`` module (``containers``, ``enums``, …) in ``REGISTRY``; the identify
+prompt and the kind maps are *assembled* from the active modules, chosen by
+``config.abstractions`` (default: all). Nothing here imports a backend or ``main``,
+so there are no import cycles.
 """
 
 from __future__ import annotations
@@ -13,189 +18,55 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from abstractions import base, containers, enums
+from abstractions.base import Abstraction, Candidate
+from abstractions.base import BackendError as BackendError  # re-export for callers
 
 STAGE_ID = "abstraction_recovery"
 STAGE_VERSION = "0.1.0"
 SCHEMA_VERSION = 1
 
-
-class BackendError(RuntimeError):
-    """Base for a backend's own failures (a claude CLI crash, an LLM/API
-    error). ``run_stage`` catches this to fail open — a backend failure must
-    never leave partially-edited code behind."""
+#: every registered abstraction family. Order = default identify-prompt order and
+#: default candidate priority. Add a family by adding its module here.
+REGISTRY: tuple[Abstraction, ...] = (containers.MODULE, enums.MODULE)
 
 
-@dataclass(frozen=True)
-class Candidate:
-    """A C-idiom implementation worth replacing with a Rust abstraction."""
-
-    kind: str
-    file: str
-    function: str
-    description: str
+def active_modules(config: dict[str, Any]) -> list[Abstraction]:
+    """The abstraction families active for this run (``config.abstractions``)."""
+    return base.select(list(REGISTRY), config)
 
 
-#: candidate ``kind`` -> the Rust target the transform produces. Most map to a
-#: std collection; ``tagged_union`` maps to a data-carrying ``enum`` (a whole-type
-#: migration, not a one-field swap -- see ENUM_TRANSFORM_PROMPT).
-KIND_TARGET = {
-    "vec": "Vec",
-    "vecdeque": "VecDeque",
-    "hashmap": "HashMap",
-    "hashset": "HashSet",
-    "binaryheap": "BinaryHeap",
-    "btreemap": "BTreeMap",
-    "btreeset": "BTreeSet",
-    "bytebuf": "Vec<u8>",
-    "tagged_union": "enum",
-}
+#: candidate ``kind`` -> Rust target, unioned over ALL families (compat constant;
+#: unchanged by config). ``tagged_union`` -> ``enum``; the rest -> std collections.
+KIND_TARGET: dict[str, str] = base.kind_target_map(list(REGISTRY))
 
-#: kinds whose recovery is a whole-crate, multi-file type migration (not a
-#: one-field container swap). These require an agentic backend; the single-shot
-#: ``llm`` backend declines them.
-WHOLE_CRATE_KINDS = frozenset({"tagged_union"})
+#: kinds whose recovery is a whole-crate, multi-file type migration (agentic-only;
+#: the single-shot ``llm`` backend declines them).
+WHOLE_CRATE_KINDS: frozenset[str] = base.whole_crate_kinds(list(REGISTRY))
 
-#: shared across backends; bump when the survey wording changes. v5:
-#: principle-based (Ownership / Contract / Gap) + field-sync, now the single
-#: shared identify prompt for both the claude and llm backends. v6: also
-#: recognize a growable char/byte buffer / string builder -> Vec<u8>. v7: also
-#: recognize an INTERNAL tagged union (kind+payload) -> a data-carrying enum. v8:
-#: tagged-union viability judged by extern "C" exposure, not C2Rust's blanket
-#: `pub`; name the "fat struct" AST/IR node idiom explicitly. v9: report EVERY
-#: distinct recoverable structure (container AND tagged union), not a single pick.
-#: v10: rank candidates by IMPACT/pervasiveness, not ease -- a crate-wide tagged
-#: union (AST/IR node) is highest-impact and must not be omitted for easy containers.
-IDENTIFY_VERSION = 10
+#: bump when any family's prompt wording changes. v10 and earlier were a single
+#: monolithic prompt; v11 is the same content assembled from the modular registry.
+IDENTIFY_VERSION = 11
 
-# The survey prompt is backend-independent -- both the agentic (claude) and the
-# single-prompt (llm) backends use it verbatim. It is deliberately NOT "when
-# unsure, skip": a single-shot call burns no turn budget and the pipeline gate
-# rejects any recovery that regresses the vectors, so the right posture is
-# "attempt clean textbook recoveries, decline only on a specific disqualifier".
-# The three disqualifiers (Ownership / Contract / Gap) come from the B03
-# benchmark report's root-cause taxonomy, stated case-agnostically.
-IDENTIFY_PROMPT = """\
-This Rust crate was produced by C2Rust + CRAT (automatic C->Rust
-translation), so it is raw, unsafe, C-idiom code -- and it often
-re-implements a well-known data structure by hand.
-
-Find every distinct self-contained C-style data structure that a Rust
-standard-library collection -- or, for a `kind`+payload tagged union, a
-data-carrying Rust `enum` -- could replace WITHOUT changing the crate's
-`extern "C"` public API. Recognize these patterns and the `kind` to report:
-
-  - growable/dynamic array, manual stack (LIFO)      -> vec        (Vec)
-  - queue, deque, ring / circular buffer             -> vecdeque   (VecDeque)
-  - singly / doubly linked list                      -> vec  or  vecdeque
-  - hash table / hash map                            -> hashmap    (HashMap)
-  - hash set                                         -> hashset    (HashSet)
-  - priority queue / binary heap                     -> binaryheap (BinaryHeap)
-  - ordered / balanced-BST map (AVL, red-black, ...) -> btreemap   (BTreeMap)
-  - ordered / balanced-BST set                       -> btreeset   (BTreeSet)
-  - growable char / byte buffer, string builder      -> bytebuf    (Vec<u8>)
-  - internal tagged union (`kind`/`type` + payload)  -> tagged_union (enum)
-
-The last one: a hand-rolled `char *`/`uint8_t *` buffer with a length and a
-capacity, grown by `realloc` and written via `strcpy`/`memcpy`/`sprintf`
-(a "string builder" / dynamic byte buffer) recovers to `Vec<u8>` -- prefer
-`Vec<u8>` over `String` since the `extern "C"` API traffics in raw `char *` and
-NUL-terminated bytes, which `String`'s UTF-8 invariant makes awkward.
-
-A TAGGED UNION (kind `tagged_union`) is a struct with an enum discriminant field
-(`kind`, `type`, `tag`, ...) plus payload, dispatched on by `match x.kind` /
-`if x.kind == ...` / a C `switch`, where different tag values use different
-payload. This INCLUDES the common "fat struct" node idiom -- ONE struct with a
-discriminant and MANY fields where each tag uses only a subset (a hand-written
-AST / IR / token node, e.g. a `NodeKind` + `Node {{ kind, lhs, rhs, val, ... }}`)
--- not only an explicit C `union`. It recovers to a data-carrying Rust `enum`
-(one variant per tag, carrying that tag's payload) + `match`.
-
-Viability for a tagged union is judged ONLY by `extern "C"` exposure, NOT by
-`pub`. C2Rust marks EVERY field and function `pub`, so `pub` is NOT a public
-contract here and is NOT a reason to decline. Report the tagged union when it is
-INTERNAL: no `extern "C"` / `#[no_mangle]` function takes or returns the type (by
-value or pointer) in its signature. That is the normal case for an AST / IR /
-token node in an executable -- the program is observed only through what it
-prints, so the node type is free to change. DECLINE only if an `extern "C"` /
-`#[no_mangle]` signature actually exposes the type, since a Rust enum cannot
-preserve the fixed C struct layout a C caller would depend on.
-
-A plain array / stack / queue / deque / hash table / hash set / priority queue
-/ ordered map / ordered set / byte buffer with a normal
-push/pop/get/insert/append-style API IS a good candidate -- REPORT it. Recovering it is the whole point, and a later
-verification step checks correctness, so you do NOT need to be certain the swap
-is perfect.
-
-A public struct FIELD that exposes the backing pointer or capacity (e.g.
-`data: *mut T`, `alloced`) is NOT a reason to decline: keep the field and sync
-it to the new collection after each change --
-`(*p).data = v.as_mut_ptr(); (*p).alloced = v.capacity() as _;`. A `Vec` holds
-its elements contiguously in logical order, so a dynamic array or stack
-recovers cleanly this way.
-
-Before reporting, apply three tests -- DECLINE (report nothing) if any clearly
-fails:
-
-  1. OWNERSHIP -- does the structure ALLOCATE and OWN its nodes/elements? A
-     normal tree, heap, list, or map that allocates its own nodes internally is
-     FINE -- report it (a balanced BST -> `BTreeMap`/`BTreeSet`, a heap ->
-     `BinaryHeap`). Being self-referential (nodes with next/prev/child pointers)
-     is NOT a disqualifier when the structure allocates and owns those nodes.
-     Decline ONLY when it owns NOTHING: a genuinely INTRUSIVE structure (the
-     link fields live in the CALLER's payload type and the structure allocates
-     nothing -- nodes reached by `container_of` from a member offset), an
-     allocator / memory pool / arena that hands back interior pointers into
-     memory it manages, or a function that returns the caller's own node/
-     address. A std collection owns and hides its storage, so only the
-     owns-nothing case is impossible.
-
-  2. CONTRACT -- does the public API's OBSERVABLE output pin the exact C
-     representation or a non-standard policy? Decline if it publishes the raw
-     backing array (a `*_get_buffer` / `*_raw` / `*_data` accessor, stale
-     capacity-sized slots included); if callers navigate internal NODES
-     (returns `*mut Node`, steps `list_next` / `->next`, inserts relative to a
-     node); if callers observe the internal ORDER of an implementation-ordered
-     store (a binary-heap array, a ring buffer's physical / wrapped slots); if
-     an iterator re-emits internal nodes; or if outputs encode non-standard
-     behavior (e.g. non-FIFO). A std collection lays memory out and orders
-     elements its own way.
-
-  3. GAP -- is there actually something to recover? Decline a Bloom filter or a
-     plain bit-table-over-integers (already idiomatic Rust), or any structure
-     whose defining behavior no std collection provides.
-
-Do NOT decline merely because a field exposes a pointer/capacity you can sync,
-because you are unsure whether the layout is tested, or because the code is
-unsafe C-idiom. If no disqualifier clearly applies, REPORT it. List EACH distinct
-recoverable structure you find (by kind / by type); do NOT collapse to a single
-pick when several qualify (a container and a tagged union can both be reported);
-verification decides each independently.
-
-Order them by IMPACT, highest first -- and "impact" is NOT "easiest". A structure
-is higher-impact when it PERVADES the crate (its type is threaded through many
-functions / files) or when recovering it removes the most unsafe pointer code.
-A pervasive tagged union -- e.g. an AST / IR / token node matched on all over the
-crate -- is the HIGHEST-impact recovery there is, far above a small, self-contained
-container (a lone hash map, buffer, or list used in one place). Do NOT omit the
-pervasive structural recovery just because an easier, localized container also
-qualifies: rank the high-impact one first and still report the easy ones after.
-
-Output ONLY a JSON array (no prose). Each item:
-{{"file": "<path relative to crate root>",
-  "function": "<a representative fn of the structure, or its core type's ctor; for a tagged union, a constructor that sets the tag or the core type name>",
-  "kind": "<vec|vecdeque|hashmap|hashset|binaryheap|btreemap|btreeset|bytebuf|tagged_union>",
-  "description": "<one line: what it is and where>"}}
-No suitable candidate -> []. At most {max} items.
-"""
+#: default (all-families) identify template, kept as a ``.format(max=...)``-ready
+#: string for compatibility. Config-scoped assembly is ``identify_prompt()``.
+IDENTIFY_PROMPT: str = base.build_identify_template(list(REGISTRY))
 
 
-# Transform prompt for `tagged_union` -> `enum`. Unlike the container transform
-# (swap one field's backing, touch one file), this is a whole-crate type
-# migration, so it is agentic-only (the single-shot `llm` backend declines it).
-# The agentic backends (`claude`, `opencode`) use this verbatim.
+def identify_prompt(config: dict[str, Any], limit: int) -> str:
+    """The identify prompt for this run: assembled from the active families and
+    formatted with the candidate ``limit``. Backends call this instead of
+    formatting ``IDENTIFY_PROMPT`` directly, so ``config.abstractions`` narrows what
+    the model is asked to look for."""
+    template = base.build_identify_template(active_modules(config))
+    return template.format(max=limit)
+
+
+# Transform prompt for `tagged_union` -> `enum` (agentic backends: claude,
+# opencode). A whole-crate type migration, unlike the one-file container swap.
 ENUM_TRANSFORM_PROMPT = """\
 In this Rust crate (C2Rust+CRAT output), replace the hand-rolled TAGGED UNION
 that `{function}` in `{file}` belongs to -- a struct with a `kind`/`type`
@@ -303,7 +174,9 @@ def _finder_bin(name: str) -> Path | None:
     return binp if binp.is_file() else None
 
 
-def _run_finder(name: str, args: list[str], timeout_s: int = 120) -> list[dict[str, Any]]:
+def _run_finder(
+    name: str, args: list[str], timeout_s: int = 120
+) -> list[dict[str, Any]]:
     binp = _finder_bin(name)
     if binp is None:
         return []
@@ -319,7 +192,9 @@ def _run_finder(name: str, args: list[str], timeout_s: int = 120) -> list[dict[s
     return data if isinstance(data, list) else []
 
 
-def find_tagged_unions(project: Path, limit: int = 1, min_variants: int = 3) -> list[Candidate]:
+def find_tagged_unions(
+    project: Path, limit: int = 1, min_variants: int = 3
+) -> list[Candidate]:
     """Symbolic tagged-union candidates an LLM identify scan reliably misses in a
     big crate, from two deterministic finders:
 
@@ -338,7 +213,9 @@ def find_tagged_unions(project: Path, limit: int = 1, min_variants: int = 3) -> 
         if file and func and (file, func) not in seen:
             seen.add((file, func))
             out.append(
-                Candidate(kind="tagged_union", file=file, function=func, description=desc)
+                Candidate(
+                    kind="tagged_union", file=file, function=func, description=desc
+                )
             )
 
     for it in _run_finder(

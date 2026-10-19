@@ -24,12 +24,12 @@ from typing import Any
 
 from common import (
     ENUM_TRANSFORM_PROMPT,
-    IDENTIFY_PROMPT,
     IDENTIFY_VERSION,
     KIND_TARGET,
     BackendError,
     Candidate,
     candidates_from_json,
+    identify_prompt,
 )
 
 
@@ -190,7 +190,7 @@ def identify_candidates(
     project: Path, manifest: dict[str, Any], config: dict[str, Any]
 ) -> list[Candidate]:
     limit = int(config.get("max_candidates", 1))
-    prompt = IDENTIFY_PROMPT.format(max=limit)
+    prompt = identify_prompt(config, limit)
     result = _run_claude(
         prompt, project, allowed_tools=_READ_TOOLS, max_turns=8, timeout=300
     )

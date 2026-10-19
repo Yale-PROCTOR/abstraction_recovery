@@ -1,0 +1,161 @@
+"""Registry primitives: the ``Abstraction`` model, the shared identify-prompt
+skeleton, and the assembly helpers ``common`` uses.
+
+This module imports nothing from ``common`` or the backends, so there are no
+cycles: ``common`` imports *this* plus the concrete family modules
+(``containers``, ``enums``, …) and composes them.
+
+Each family module defines a module-level ``MODULE = Abstraction(...)``. A module
+contributes:
+  - ``kinds`` — the candidate ``kind`` strings it owns (→ ``KIND_TARGET``);
+  - ``kind_target`` — each kind's Rust target;
+  - ``whole_crate`` — whether its recovery is a whole-crate type migration (needs
+    an agentic backend; the single-shot ``llm`` backend declines those kinds);
+  - ``kind_rows`` / ``detail`` / ``impact_note`` — its slice of the identify prompt.
+
+The identify prompt is assembled by ``@@MARKER@@`` string substitution (NOT
+``str.format``) so the skeleton's own ``{max}`` slot and ``{{ }}`` escapes survive
+untouched until a backend finally calls ``.format(max=...)``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Any
+
+
+class BackendError(RuntimeError):
+    """Base for a backend's own failures (a CLI crash, an LLM/API error).
+    ``run_stage`` catches this to fail open — a backend failure must never leave
+    partially-edited code behind."""
+
+
+@dataclass(frozen=True)
+class Candidate:
+    """A C-idiom implementation worth replacing with a Rust abstraction."""
+
+    kind: str
+    file: str
+    function: str
+    description: str
+
+
+@dataclass
+class Abstraction:
+    """One recoverable family (containers, enums, …)."""
+
+    name: str
+    kinds: tuple[str, ...]
+    kind_target: dict[str, str]
+    kind_rows: str  # identify-prompt kind-table line(s) for this family
+    detail: str = ""  # identify-prompt detail paragraph(s); may be empty
+    impact_note: str = ""  # extra impact-ranking sentence(s); may be empty
+    whole_crate: bool = False  # whole-crate type migration (agentic-only)
+    examples: tuple[str, ...] = field(default_factory=tuple)  # corpus cases (doc)
+
+
+# Shared skeleton. @@KIND_ROWS@@ / @@DETAILS@@ / @@IMPACT@@ / @@KINDS@@ are filled
+# by substitution from the active modules; `{max}` and `{{ }}` are left intact for
+# the backend's final `.format(max=...)`.
+SKELETON = """\
+This Rust crate was produced by C2Rust + CRAT (automatic C->Rust
+translation), so it is raw, unsafe, C-idiom code -- and it often
+re-implements a well-known abstraction by hand.
+
+Find every distinct self-contained C idiom that an idiomatic Rust abstraction
+could replace WITHOUT changing the crate's `extern "C"` public API. Recognize
+these patterns and the `kind` to report:
+
+@@KIND_ROWS@@
+@@DETAILS@@
+Before reporting, apply three tests -- DECLINE (report nothing for that
+candidate) if any clearly fails:
+
+  1. OWNERSHIP -- does the structure ALLOCATE and OWN its nodes/elements? A
+     normal tree, heap, list, or map that allocates its own nodes internally is
+     FINE -- report it (a balanced BST -> `BTreeMap`/`BTreeSet`, a heap ->
+     `BinaryHeap`). Being self-referential (nodes with next/prev/child pointers)
+     is NOT a disqualifier when the structure allocates and owns those nodes.
+     Decline ONLY when it owns NOTHING: a genuinely INTRUSIVE structure (the
+     link fields live in the CALLER's payload type and the structure allocates
+     nothing -- nodes reached by `container_of` from a member offset), an
+     allocator / memory pool / arena that hands back interior pointers into
+     memory it manages, or a function that returns the caller's own node/
+     address. A std collection owns and hides its storage, so only the
+     owns-nothing case is impossible.
+
+  2. CONTRACT -- does the public API's OBSERVABLE output pin the exact C
+     representation or a non-standard policy? Decline if it publishes the raw
+     backing array (a `*_get_buffer` / `*_raw` / `*_data` accessor, stale
+     capacity-sized slots included); if callers navigate internal NODES
+     (returns `*mut Node`, steps `list_next` / `->next`, inserts relative to a
+     node); if callers observe the internal ORDER of an implementation-ordered
+     store (a binary-heap array, a ring buffer's physical / wrapped slots); if
+     an iterator re-emits internal nodes; or if outputs encode non-standard
+     behavior (e.g. non-FIFO). A std collection lays memory out and orders
+     elements its own way.
+
+  3. GAP -- is there actually something to recover? Decline a Bloom filter or a
+     plain bit-table-over-integers (already idiomatic Rust), or any structure
+     whose defining behavior no std collection provides.
+
+Do NOT decline merely because a field exposes a pointer/capacity you can sync,
+because you are unsure whether the layout is tested, or because the code is
+unsafe C-idiom. If no disqualifier clearly applies, REPORT it. List EACH distinct
+recoverable structure you find (by kind / by type); do NOT collapse to a single
+pick when several qualify; verification decides each independently.
+
+Order them by IMPACT, highest first -- and "impact" is NOT "easiest". A structure
+is higher-impact when it PERVADES the crate (its type is threaded through many
+functions / files) or when recovering it removes the most unsafe pointer code.@@IMPACT@@
+
+Output ONLY a JSON array (no prose). Each item:
+{{"file": "<path relative to crate root>",
+  "function": "<a representative fn of the structure, or its core type's ctor; for a tagged union, a constructor that sets the tag or the core type name>",
+  "kind": "<@@KINDS@@>",
+  "description": "<one line: what it is and where>"}}
+No suitable candidate -> []. At most {max} items.
+"""
+
+
+def kind_target_map(modules: list[Abstraction]) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for m in modules:
+        out.update(m.kind_target)
+    return out
+
+
+def whole_crate_kinds(modules: list[Abstraction]) -> frozenset[str]:
+    return frozenset(k for m in modules if m.whole_crate for k in m.kinds)
+
+
+def active_kinds(modules: list[Abstraction]) -> frozenset[str]:
+    return frozenset(k for m in modules for k in m.kinds)
+
+
+def build_identify_template(modules: list[Abstraction]) -> str:
+    """Assemble a ``.format(max=...)``-ready identify template from ``modules``.
+
+    Uses ``@@MARKER@@`` substitution so the skeleton's ``{max}`` / ``{{ }}`` are
+    preserved for the backend's final format call."""
+    kind_rows = "".join(m.kind_rows for m in modules).rstrip("\n")
+    details = "\n\n".join(m.detail.strip("\n") for m in modules if m.detail.strip())
+    impacts = " ".join(m.impact_note.strip() for m in modules if m.impact_note.strip())
+    kinds = "|".join(k for m in modules for k in m.kinds)
+    return (
+        SKELETON.replace("@@KIND_ROWS@@", kind_rows)
+        .replace("@@DETAILS@@", ("\n" + details + "\n") if details else "")
+        .replace("@@IMPACT@@", (" " + impacts) if impacts else "")
+        .replace("@@KINDS@@", kinds)
+    )
+
+
+def select(modules: list[Abstraction], config: dict[str, Any]) -> list[Abstraction]:
+    """The active modules for a run. ``config.abstractions`` is an optional list of
+    module names; absent/empty/all-unknown → every registered module (fail-safe)."""
+    names = config.get("abstractions")
+    if not names:
+        return list(modules)
+    wanted = {str(n).lower() for n in names}
+    chosen = [m for m in modules if m.name in wanted]
+    return chosen or list(modules)

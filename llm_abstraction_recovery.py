@@ -28,13 +28,13 @@ from pathlib import Path
 from typing import Any
 
 from common import (
-    IDENTIFY_PROMPT,
     IDENTIFY_VERSION,
     KIND_TARGET,
     WHOLE_CRATE_KINDS,
     BackendError,
     Candidate,
     candidates_from_json,
+    identify_prompt,
 )
 
 
@@ -287,7 +287,7 @@ def identify_candidates(
         used += len(chunk)
 
     user = (
-        IDENTIFY_PROMPT.format(max=limit) + "\n\nThe crate's source:\n" + "".join(parts)
+        identify_prompt(config, limit) + "\n\nThe crate's source:\n" + "".join(parts)
     )
     reply = _chat(
         "You are a careful Rust code reviewer. Reply with ONLY the requested JSON.",

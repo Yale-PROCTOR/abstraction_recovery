@@ -28,12 +28,12 @@ from typing import Any
 
 from common import (
     ENUM_TRANSFORM_PROMPT,
-    IDENTIFY_PROMPT,
     IDENTIFY_VERSION,
     KIND_TARGET,
     BackendError,
     Candidate,
     candidates_from_json,
+    identify_prompt,
 )
 
 # Same agentic transform/repair prompts as the claude backend (they describe the
@@ -186,7 +186,7 @@ def identify_candidates(
 ) -> list[Candidate]:
     limit = int(config.get("max_candidates", 1))
     model = _model(config)
-    prompt = IDENTIFY_PROMPT.format(max=limit)
+    prompt = identify_prompt(config, limit)
     text = _run_opencode(prompt, project, model=model, timeout=300)
     _account("identify", model)
     return candidates_from_json(text, limit)

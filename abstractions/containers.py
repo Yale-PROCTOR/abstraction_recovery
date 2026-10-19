@@ -1,0 +1,63 @@
+"""Containers family: hand-rolled C data structures → Rust std collections.
+
+The original abstraction_recovery target, and the richest family. Local, one-file
+swaps (one field's backing changes; the `extern "C"` ABI is preserved), so it is
+single-shot (`llm`) feasible as well as agentic.
+"""
+
+from __future__ import annotations
+
+from .base import Abstraction
+
+_KIND_TARGET = {
+    "vec": "Vec",
+    "vecdeque": "VecDeque",
+    "hashmap": "HashMap",
+    "hashset": "HashSet",
+    "binaryheap": "BinaryHeap",
+    "btreemap": "BTreeMap",
+    "btreeset": "BTreeSet",
+    "bytebuf": "Vec<u8>",
+}
+
+_KIND_ROWS = """\
+  - growable/dynamic array, manual stack (LIFO)      -> vec        (Vec)
+  - queue, deque, ring / circular buffer             -> vecdeque   (VecDeque)
+  - singly / doubly linked list                      -> vec  or  vecdeque
+  - hash table / hash map                            -> hashmap    (HashMap)
+  - hash set                                         -> hashset    (HashSet)
+  - priority queue / binary heap                     -> binaryheap (BinaryHeap)
+  - ordered / balanced-BST map (AVL, red-black, ...) -> btreemap   (BTreeMap)
+  - ordered / balanced-BST set                       -> btreeset   (BTreeSet)
+  - growable char / byte buffer, string builder      -> bytebuf    (Vec<u8>)
+"""
+
+_DETAIL = """\
+The byte buffer: a hand-rolled `char *`/`uint8_t *` buffer with a length and a
+capacity, grown by `realloc` and written via `strcpy`/`memcpy`/`sprintf`
+(a "string builder" / dynamic byte buffer) recovers to `Vec<u8>` -- prefer
+`Vec<u8>` over `String` since the `extern "C"` API traffics in raw `char *` and
+NUL-terminated bytes, which `String`'s UTF-8 invariant makes awkward.
+
+A plain array / stack / queue / deque / hash table / hash set / priority queue
+/ ordered map / ordered set / byte buffer with a normal push/pop/get/insert/
+append-style API IS a good candidate -- REPORT it. Recovering it is the whole
+point, and a later verification step checks correctness, so you do NOT need to
+be certain the swap is perfect.
+
+A public struct FIELD that exposes the backing pointer or capacity (e.g.
+`data: *mut T`, `alloced`) is NOT a reason to decline: keep the field and sync
+it to the new collection after each change --
+`(*p).data = v.as_mut_ptr(); (*p).alloced = v.capacity() as _;`. A `Vec` holds
+its elements contiguously in logical order, so a dynamic array or stack
+recovers cleanly this way."""
+
+MODULE = Abstraction(
+    name="containers",
+    kinds=tuple(_KIND_TARGET),
+    kind_target=_KIND_TARGET,
+    kind_rows=_KIND_ROWS,
+    detail=_DETAIL,
+    whole_crate=False,
+    examples=("array_list", "cc_array", "binary_heap", "cc_hashset_lib"),
+)
