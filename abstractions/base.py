@@ -95,9 +95,10 @@ candidate) if any clearly fails:
      behavior (e.g. non-FIFO). A std collection lays memory out and orders
      elements its own way.
 
-  3. GAP -- is there actually something to recover? Decline a Bloom filter or a
-     plain bit-table-over-integers (already idiomatic Rust), or any structure
-     whose defining behavior no std collection provides.
+  3. GAP -- is there actually something to recover? Decline when the structure is
+     already idiomatic in Rust (a thin wrapper over a fixed array / bit-set of
+     integers that a plain `[T]` or `Vec` already expresses), or when its defining
+     behavior is something no std collection provides.
 
 Do NOT decline merely because a field exposes a pointer/capacity you can sync,
 because you are unsure whether the layout is tested, or because the code is

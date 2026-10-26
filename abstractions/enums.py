@@ -24,10 +24,11 @@ A TAGGED UNION (kind `tagged_union`) is a struct with an enum discriminant field
 (`kind`, `type`, `tag`, ...) plus payload, dispatched on by `match x.kind` /
 `if x.kind == ...` / a C `switch`, where different tag values use different
 payload. This INCLUDES the common "fat struct" node idiom -- ONE struct with a
-discriminant and MANY fields where each tag uses only a subset (a hand-written
-AST / IR / token node, e.g. a `NodeKind` + `Node {{ kind, lhs, rhs, val, ... }}`)
--- not only an explicit C `union`. It recovers to a data-carrying Rust `enum`
-(one variant per tag, carrying that tag's payload) + `match`.
+discriminant and MANY fields where each tag uses only a subset (typical of a
+hand-written AST / IR / token node: a `*Kind` discriminant enum plus a struct
+holding the union of all variants' fields) -- not only an explicit C `union`. It
+recovers to a data-carrying Rust `enum` (one variant per tag, carrying that tag's
+payload) + `match`.
 
 Viability for a tagged union is judged ONLY by `extern "C"` exposure, NOT by
 `pub`. C2Rust marks EVERY field and function `pub`, so `pub` is NOT a public

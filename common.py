@@ -77,8 +77,8 @@ Rules:
 - Define an `enum` with ONE variant per tag value, each carrying exactly the
   payload that tag uses. The discriminant field and the now-per-variant payload
   fields of the old struct go away.
-- Replace every constructor that sets the tag (e.g. `new_node(ND_ADD, ...)`) with
-  construction of the matching enum variant.
+- Replace every constructor that sets the tag (e.g. a `new_*(KIND, ...)` factory)
+  with construction of the matching enum variant.
 - Replace every dispatch on the tag (`match x.kind {{ ... }}`, `if x.kind == ...`,
   a C `switch`) with a `match` on the enum; each arm binds its variant's payload
   by pattern instead of reading shared fields.
