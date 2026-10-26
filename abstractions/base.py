@@ -52,6 +52,22 @@ class Abstraction:
     impact_note: str = ""  # extra impact-ranking sentence(s); may be empty
     whole_crate: bool = False  # whole-crate type migration (agentic-only)
     examples: tuple[str, ...] = field(default_factory=tuple)  # corpus cases (doc)
+    # transform prompts, owned by the family (like its identify slice):
+    # `transform_agentic` for claude/opencode (edit-in-place, run cargo),
+    # `transform_single` for the single-shot llm (whole file in/out). Templates
+    # take {function} {file} {target} (+ {content} for single); use `{{ }}` for
+    # literal braces. transform_single=None => llm declines this family (e.g. a
+    # whole-crate migration).
+    transform_agentic: str = ""
+    transform_single: str | None = None
+
+
+def module_for_kind(modules: list["Abstraction"], kind: str) -> "Abstraction | None":
+    """The family that owns ``kind`` (first match), or None."""
+    for m in modules:
+        if kind in m.kinds:
+            return m
+    return None
 
 
 # Shared skeleton. @@KIND_ROWS@@ / @@DETAILS@@ / @@IMPACT@@ / @@KINDS@@ are filled

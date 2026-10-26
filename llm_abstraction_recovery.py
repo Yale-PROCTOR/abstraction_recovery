@@ -35,6 +35,7 @@ from common import (
     Candidate,
     candidates_from_json,
     identify_prompt,
+    single_transform_prompt,
 )
 from telemetry import Telemetry
 
@@ -169,35 +170,6 @@ _TRANSFORM_SYS = (
     "with no explanation."
 )
 
-_TRANSFORM_USER = """\
-Replace the hand-written data structure that `{function}` in `{file}` belongs
-to with the idiomatic Rust collection `{target}`.
-
-Rules:
-- Preserve the EXACT public API: every `extern "C"` / `#[no_mangle]` function
-  keeps its signature and linkage. Callers must not notice.
-- Preserve observable behavior: the same results, ordering, and side effects.
-- Back the structure with `{target}` and express its operations through that
-  collection's API; remove the now-dead hand-rolled allocation / linking /
-  hashing / balancing code it subsumes.
-- Do NOT introduce new `unsafe`. The only permitted unsafe is the minimum
-  required at the `extern "C"` boundary itself; express the collection's
-  operations through its SAFE std API. Do not retain raw pointers
-  (`*mut`/`*const`), `Box::into_raw`/`from_raw`, or `malloc`/`free` for data
-  the collection now owns.
-- Change ONLY this data structure: its type/definition and the code that reads
-  or writes it. Do NOT modify unrelated code, and do NOT "improve" unrelated
-  lines even if they look unidiomatic or unsafe.
-- The file MUST still compile as part of the crate.
-
-Current contents of `{file}`:
-```rust
-{content}
-```
-
-Output the COMPLETE rewritten contents of `{file}` and NOTHING else.
-"""
-
 _REPAIR_SYS = _TRANSFORM_SYS
 
 _REPAIR_USER = """\
@@ -299,23 +271,16 @@ def transform_candidate(
             "single-shot llm backend cannot do; use an agentic backend "
             "(opencode / claude)"
         )
-    target = KIND_TARGET.get(candidate.kind, "Vec")
     path = project / candidate.file
     if not path.is_file():
         raise LlmError(f"candidate file not found: {candidate.file}")
     content = path.read_text(encoding="utf-8", errors="replace")
-    reply = _chat(
-        _TRANSFORM_SYS,
-        _TRANSFORM_USER.format(
-            function=candidate.function,
-            file=candidate.file,
-            target=target,
-            content=content,
-        ),
-        kind="transform",
-        config=config,
-        timeout=600,
-    )
+    user = single_transform_prompt(candidate, content)
+    if user is None:  # agentic-only family without a single-shot prompt
+        raise LlmError(
+            f"'{candidate.kind}' has no single-shot transform; use an agentic backend"
+        )
+    reply = _chat(_TRANSFORM_SYS, user, kind="transform", config=config, timeout=600)
     path.write_text(_extract_code(reply) + "\n", encoding="utf-8")
 
 

@@ -23,11 +23,10 @@ from pathlib import Path
 from typing import Any
 
 from common import (
-    ENUM_TRANSFORM_PROMPT,
     IDENTIFY_VERSION,
-    KIND_TARGET,
     BackendError,
     Candidate,
+    agentic_transform_prompt,
     candidates_from_json,
     identify_prompt,
 )
@@ -136,33 +135,6 @@ def extra_metadata() -> dict[str, Any]:
     return {"turns": _TURNS["n"]}
 
 
-_TRANSFORM_PROMPT = """\
-In this Rust crate (C2Rust+CRAT output), replace the hand-written data
-structure that `{function}` in `{file}` belongs to with the idiomatic Rust
-collection `{target}`.
-
-Rules:
-- Preserve the EXACT public API: every `extern "C"` / `#[no_mangle]`
-  function keeps its signature and linkage. Callers must not notice.
-- Preserve observable behavior: the same results, ordering, and side
-  effects the test vectors check.
-- Back the structure with `{target}` and express its operations through
-  that collection's API; remove the now-dead hand-rolled allocation /
-  linking / hashing / balancing code it subsumes.
-- Do NOT introduce new `unsafe`. The only permitted unsafe is the minimum
-  required at the `extern "C"` boundary itself; express the collection's
-  operations through its SAFE std API. Do not retain raw pointers
-  (`*mut`/`*const`), `Box::into_raw`/`from_raw`, or `malloc`/`free` for
-  data the collection now owns.
-- Change ONLY this data structure: its type/definition and the code that
-  reads or writes it. Do NOT modify any other code, and do NOT "improve"
-  unrelated lines even if they look unidiomatic or unsafe -- leave the rest
-  byte-for-byte unchanged. Other pipeline stages own those; this keeps the
-  change small, reviewable, and cleanly attributable per stage.
-- The crate MUST still compile. Run `cargo build` and fix any errors you
-  introduce before finishing.
-"""
-
 _REPAIR_PROMPT = """\
 Your rewrite of `{function}` in `{file}` left the crate not compiling.
 `cargo build` reported:
@@ -193,15 +165,7 @@ def transform_candidate(
     manifest: dict[str, Any],
     config: dict[str, Any],
 ) -> None:
-    if candidate.kind == "tagged_union":
-        prompt = ENUM_TRANSFORM_PROMPT.format(
-            function=candidate.function, file=candidate.file
-        )
-    else:
-        target = KIND_TARGET.get(candidate.kind, "Vec")
-        prompt = _TRANSFORM_PROMPT.format(
-            function=candidate.function, file=candidate.file, target=target
-        )
+    prompt = agentic_transform_prompt(candidate)
     result = _run_claude(
         prompt, project, allowed_tools=_EDIT_TOOLS, max_turns=30, timeout=900
     )

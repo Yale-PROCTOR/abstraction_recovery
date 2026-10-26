@@ -71,37 +71,48 @@ def identify_prompt(config: dict[str, Any], limit: int) -> str:
     return template.format(max=limit)
 
 
-# Transform prompt for `tagged_union` -> `enum` (agentic backends: claude,
-# opencode). A whole-crate type migration, unlike the one-file container swap.
-ENUM_TRANSFORM_PROMPT = """\
-In this Rust crate (C2Rust+CRAT output), replace the hand-rolled TAGGED UNION
-that `{function}` in `{file}` belongs to -- a struct with a `kind`/`type`
-discriminant field plus payload fields (or a `union`), dispatched on by
-`match`/`if` on that tag -- with a data-carrying Rust `enum`.
+def _module_for(candidate: Candidate) -> Abstraction:
+    """The family that owns ``candidate.kind``, or raise. An unknown / missing
+    kind is a malformed candidate (see ``candidates_from_json``), never silently
+    coerced to a default -- which could mis-transform a structure into the wrong
+    Rust type and still compile."""
+    mod = base.module_for_kind(list(REGISTRY), candidate.kind)
+    if mod is None:
+        raise BackendError(
+            f"candidate kind {candidate.kind!r} "
+            f"({candidate.file}:{candidate.function}) is not a registered "
+            f"abstraction family; expected one of {sorted(ALL_KINDS)}"
+        )
+    return mod
 
-Rules:
-- Define an `enum` with ONE variant per tag value, each carrying exactly the
-  payload that tag uses. The discriminant field and the now-per-variant payload
-  fields of the old struct go away.
-- Replace every constructor that sets the tag (e.g. a `new_*(KIND, ...)` factory)
-  with construction of the matching enum variant.
-- Replace every dispatch on the tag (`match x.kind {{ ... }}`, `if x.kind == ...`,
-  a C `switch`) with a `match` on the enum; each arm binds its variant's payload
-  by pattern instead of reading shared fields.
-- This is a WHOLE-CRATE change: edit EVERY file that constructs, reads, or
-  matches on this type -- not only `{file}`. Grep the crate for the type and its
-  discriminant to find them all.
-- Preserve the EXACT public API and observable behavior: every `extern "C"` /
-  `#[no_mangle]` function keeps its signature and linkage, and what the program
-  prints / returns is unchanged. The tagged type must stay INTERNAL; if a public
-  signature mentions it, keep a thin boundary conversion rather than exposing the
-  enum across `extern "C"`.
-- Prefer safe code: the enum + `match` should remove the raw-pointer / tag casts
-  the old dispatch used. Do NOT introduce new `unsafe` beyond the minimum the
-  `extern "C"` boundary already requires.
-- The crate MUST still compile. Run `cargo build` and fix any errors you
-  introduce before finishing.
-"""
+
+def _target_for(candidate: Candidate) -> str:
+    """The Rust target for a candidate's kind (vec->Vec, tagged_union->enum);
+    raises on an unregistered kind rather than defaulting."""
+    return _module_for(candidate).kind_target[candidate.kind]
+
+
+def agentic_transform_prompt(candidate: Candidate) -> str:
+    """The agentic (claude/opencode) transform prompt for a candidate, from the
+    family that owns its kind."""
+    mod = _module_for(candidate)
+    return mod.transform_agentic.format(
+        function=candidate.function, file=candidate.file, target=_target_for(candidate)
+    )
+
+
+def single_transform_prompt(candidate: Candidate, content: str) -> str | None:
+    """The single-shot (llm) transform prompt for a candidate, or None if the
+    owning family is agentic-only (a whole-crate migration, e.g. tagged_union)."""
+    mod = _module_for(candidate)
+    if mod.transform_single is None:
+        return None
+    return mod.transform_single.format(
+        function=candidate.function,
+        file=candidate.file,
+        target=_target_for(candidate),
+        content=content,
+    )
 
 
 def extract_json_array(text: str) -> list[dict[str, Any]]:

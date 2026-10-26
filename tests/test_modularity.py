@@ -60,6 +60,23 @@ def test_candidates_from_json_rejects_missing_or_unknown_kind() -> None:
         )
 
 
+def test_transform_prompt_dispatch_by_kind() -> None:
+    # each family owns its transform prompt; common dispatches by kind.
+    vec = Candidate(kind="vec", file="a.rs", function="f", description="")
+    tu = Candidate(kind="tagged_union", file="n.rs", function="Node", description="")
+    # agentic: container kind -> collection prompt (names the target); tagged
+    # union -> the whole-crate enum prompt.
+    assert "Vec" in common.agentic_transform_prompt(vec)
+    assert "WHOLE-CRATE" in common.agentic_transform_prompt(tu)
+    # single-shot: containers have one; the agentic-only enum family declines.
+    assert common.single_transform_prompt(vec, "// code") is not None
+    assert common.single_transform_prompt(tu, "// code") is None
+    # an unregistered kind raises rather than defaulting to a container / Vec.
+    bad = Candidate(kind="treap", file="a.rs", function="f", description="")
+    with pytest.raises(common.BackendError):
+        common.agentic_transform_prompt(bad)
+
+
 def test_identify_prompt_narrows_to_active_families() -> None:
     allp = common.identify_prompt({}, 1)
     assert "vec" in allp and "tagged_union" in allp

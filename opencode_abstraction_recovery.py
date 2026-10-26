@@ -27,19 +27,18 @@ from pathlib import Path
 from typing import Any
 
 from common import (
-    ENUM_TRANSFORM_PROMPT,
     IDENTIFY_VERSION,
-    KIND_TARGET,
     BackendError,
     Candidate,
+    agentic_transform_prompt,
     candidates_from_json,
     identify_prompt,
 )
 from telemetry import Telemetry
 
-# Same agentic transform/repair prompts as the claude backend (they describe the
-# task, not the agent); kept local so the two backends can diverge if needed.
-from claude_abstraction_recovery import _REPAIR_PROMPT, _TRANSFORM_PROMPT
+# The repair prompt is backend-agnostic and shared with the claude backend; the
+# per-family transform prompts come from the registry via agentic_transform_prompt.
+from claude_abstraction_recovery import _REPAIR_PROMPT
 
 
 class OpencodeError(BackendError):
@@ -190,15 +189,7 @@ def transform_candidate(
     config: dict[str, Any],
 ) -> None:
     model = _model(config)
-    if candidate.kind == "tagged_union":
-        prompt = ENUM_TRANSFORM_PROMPT.format(
-            function=candidate.function, file=candidate.file
-        )
-    else:
-        target = KIND_TARGET.get(candidate.kind, "Vec")
-        prompt = _TRANSFORM_PROMPT.format(
-            function=candidate.function, file=candidate.file, target=target
-        )
+    prompt = agentic_transform_prompt(candidate)
     _run_opencode(prompt, project, model=model, timeout=900)
     _account("transform", model)
 
