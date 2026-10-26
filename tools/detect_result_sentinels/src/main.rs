@@ -1,16 +1,39 @@
-//! `detect_result_sentinels` — a DETECTION analyzer for the abstraction_recovery
-//! `result` family.
+//! `detect_result_sentinels` — finds the functions that report errors the C way,
+//! so the `result` recovery step can turn them into Rust `Result` / `Option`.
 //!
-//! C signals failure out-of-band: a status enum (`CC_OK` / `CC_ERR_*`) returned and
-//! checked by callers, or a nullable `*mut` return. In a large crate — e.g.
-//! Collections-C, where `cc_stat` is returned by hundreds of functions — an LLM
-//! identify scan tends to pick an arbitrary, often app-layer function and overlook
-//! the core error-returning API. This pass enumerates the error-returning functions
-//! deterministically and ranks them by how pervasively they are called, so the
-//! `result` family can inject the high-impact ones as hints the model can't miss.
+//! ## The problem it solves
 //!
-//! Pure syntactic (`syn`); it does not build the target crate. Emits a JSON array,
-//! highest score first:
+//! C has no exceptions, so a function reports failure *through its return value*:
+//! it returns a status code (an `*_OK` success / `*_ERR*` failure enum, or a bare
+//! `0` / `-1` / errno) that the caller is supposed to check, or it returns a
+//! pointer that may be `NULL`. The `result` abstraction rewrites that pattern into
+//! idiomatic Rust — `Result<T, E>` threaded with `?`, or `Option<T>`. But first
+//! something has to point at *which* functions use the C pattern.
+//!
+//! In a large crate, many functions return a status code, and the ones that matter
+//! most — the core API called all over the crate — are easy to miss or mis-rank by
+//! eye (an LLM scan often latches onto some arbitrary, shallow function instead).
+//! This tool finds them all mechanically and puts the most-used ones first, so the
+//! recovery works on the functions whose conversion cleans up the most code.
+//!
+//! ## What it does
+//!
+//! It reads the crate's Rust source *as text* (parsed with `syn`; it never builds
+//! the crate) and reports every function that either:
+//!   - returns a status / error-code enum          -> kind `result`, or
+//!   - returns a pointer that can be `NULL`         -> kind `option`.
+//!
+//! Each one is scored by how *pervasive* it is — how many places across the crate
+//! call it, and how many of those sites check its result — so the highest-leverage
+//! functions rank first. The caller (`common.find_result_sentinels`) hands the top
+//! few to the model as hints it can't overlook.
+//!
+//! It only DETECTS; it changes no code. Rewriting a flagged function into
+//! `Result` / `Option` is the model's job in the recovery step.
+//!
+//! ## Output
+//!
+//! A JSON array, highest score first:
 //!   [{ "file", "function", "kind": "result"|"option", "error_type",
 //!      "extern_c": bool, "call_sites": N, "error_sites": N, "score": N }]
 //!
