@@ -21,7 +21,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from abstractions import base, containers, enums
+from abstractions import base, containers, enums, result
 from abstractions.base import Abstraction, Candidate
 from abstractions.base import BackendError as BackendError  # re-export for callers
 
@@ -31,7 +31,11 @@ SCHEMA_VERSION = 1
 
 #: every registered abstraction family. Order = default identify-prompt order and
 #: default candidate priority. Add a family by adding its module here.
-REGISTRY: tuple[Abstraction, ...] = (containers.MODULE, enums.MODULE)
+REGISTRY: tuple[Abstraction, ...] = (
+    containers.MODULE,
+    enums.MODULE,
+    result.MODULE,
+)
 
 
 def active_modules(config: dict[str, Any]) -> list[Abstraction]:
@@ -274,3 +278,43 @@ def find_tagged_unions(
                 f"void* {it.get('shape', 'union')} -> enum -- symbolic",
             )
     return out[:limit]
+
+
+def find_result_sentinels(project: Path, limit: int = 1) -> list[Candidate]:
+    """Symbolic error-handling candidates from ``detect_result_sentinels``: the
+    error-returning functions (status-enum -> ``result``, nullable extern "C"
+    constructor -> ``option``), ranked by pervasiveness. Surfaces the high-impact
+    core API an LLM identify scan tends to overlook. Fail-open: empty if the tool
+    is absent or errors."""
+    out: list[Candidate] = []
+    seen: set[tuple[str, str]] = set()
+    # over-fetch so the ranked top-`limit` is meaningful, then cap
+    for it in _run_finder(
+        "detect_result_sentinels",
+        ["--crate", str(project), "--limit", str(max(limit * 4, 12))],
+    ):
+        kind = "option" if it.get("kind") == "option" else "result"
+        file, func = str(it.get("file", "")), str(it.get("function", ""))
+        if file and func and (file, func) not in seen:
+            seen.add((file, func))
+            out.append(
+                Candidate(
+                    kind=kind,
+                    file=file,
+                    function=func,
+                    description=(
+                        f"{kind} via {it.get('error_type', '?')} "
+                        f"({it.get('call_sites', '?')} call-sites) -- symbolic"
+                    ),
+                )
+            )
+    return out[:limit]
+
+
+#: family name -> its symbolic DETECTION analyzer (deterministic candidate hints
+#: injected into identify). ``main`` runs the active families' analyzers and merges
+#: their hints with the LLM candidates. Add an entry when a family gets an analyzer.
+SYMBOLIC_ANALYZERS = {
+    "enums": find_tagged_unions,
+    "result": find_result_sentinels,
+}

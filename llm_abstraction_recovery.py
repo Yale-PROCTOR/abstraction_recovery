@@ -173,8 +173,8 @@ _TRANSFORM_SYS = (
 _REPAIR_SYS = _TRANSFORM_SYS
 
 _REPAIR_USER = """\
-Your rewrite of `{file}` (replacing a data structure with `{target}`) left the
-crate not compiling. `cargo build` reported:
+Your `{target}` recovery of `{file}` left the crate not compiling.
+`cargo build` reported:
 
 {errors}
 
@@ -183,16 +183,16 @@ Current contents of `{file}`:
 {content}
 ```
 
-Fix ONLY what is needed so the crate compiles, keeping the std-collection
-rewrite and the original `extern "C"` signatures. Output the COMPLETE fixed
-contents of `{file}` and NOTHING else.
+Fix ONLY what is needed so the crate compiles, keeping the `{target}` recovery
+and the original `extern "C"` signatures. Output the COMPLETE fixed contents of
+`{file}` and NOTHING else.
 """
 
 _REFINE_SYS = _TRANSFORM_SYS
 
 _REFINE_USER = """\
-Your rewrite of `{file}` (replacing a data structure with `{target}`) compiles,
-but a static-analysis pass found avoidable, non-idiomatic residue:
+Your `{target}` recovery of `{file}` compiles, but a static-analysis pass found
+avoidable, non-idiomatic residue:
 
 {critique}
 
@@ -203,10 +203,10 @@ Current contents of `{file}`:
 
 Address every point above WITHOUT changing observable behavior or any
 `extern "C"` / `#[no_mangle]` signature (keep those byte-for-byte). Keep the
-std-collection rewrite; drive the flagged unsafe / raw-pointer / C-allocation
-residue toward zero by expressing the structure through the safe `{target}` API.
-The crate MUST still compile. Output the COMPLETE rewritten contents of `{file}`
-and NOTHING else.
+`{target}` recovery; drive the flagged unsafe / raw-pointer / C-allocation
+residue toward zero by expressing it through the safe `{target}` API. The crate
+MUST still compile. Output the COMPLETE rewritten contents of `{file}` and
+NOTHING else.
 """
 
 

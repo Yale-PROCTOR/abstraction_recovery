@@ -118,17 +118,19 @@ def test_symbolic_tagged_union_merge(tmp_path, monkeypatch) -> None:
         kind="tagged_union", file="codegen.rs", function="Node", description="tu"
     )
     monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [container])
-    monkeypatch.setattr(main, "find_tagged_unions", lambda *a, **k: [tu])
+    # patch the enums family's analyzer in the shared registry
+    monkeypatch.setitem(common.SYMBOLIC_ANALYZERS, "enums", lambda *a, **k: [tu])
     monkeypatch.setattr(main, "validate", lambda p: (True, ""))
     done: list[str] = []
     monkeypatch.setattr(
         claude, "transform_candidate", lambda p, c, m, cfg: done.append(c.kind)
     )
 
+    # scope to containers+enums so other families' analyzers don't shell on the fixture
     env = lambda cfg: {  # noqa: E731
         "inputs": {"rust_project": str(src)},
         "outputs": {"rust_project": str(dst)},
-        "config": cfg,
+        "config": {"abstractions": ["containers", "enums"], **cfg},
     }
 
     done.clear()

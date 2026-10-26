@@ -24,7 +24,11 @@ from common import Candidate
 
 
 def test_registry_default_is_all() -> None:
-    assert [m.name for m in common.active_modules({})] == ["containers", "enums"]
+    assert [m.name for m in common.active_modules({})] == [
+        "containers",
+        "enums",
+        "result",
+    ]
 
 
 def test_select_narrows_and_fails_safe() -> None:
@@ -35,6 +39,7 @@ def test_select_narrows_and_fails_safe() -> None:
     assert [m.name for m in common.active_modules({"abstractions": ["nope"]})] == [
         "containers",
         "enums",
+        "result",
     ]
 
 
@@ -112,7 +117,7 @@ def test_containers_only_drops_tagged_union_and_skips_symbolic(
         called["symbolic"] = True
         return [Candidate("tagged_union", "n.rs", "Node", "tu")]
 
-    monkeypatch.setattr(main, "find_tagged_unions", fake_find)
+    monkeypatch.setitem(common.SYMBOLIC_ANALYZERS, "enums", fake_find)
     monkeypatch.setattr(main, "validate", lambda p: (True, ""))
     done: list[str] = []
     monkeypatch.setattr(
