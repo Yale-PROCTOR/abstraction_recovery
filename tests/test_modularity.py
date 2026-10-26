@@ -1,9 +1,21 @@
-"""Modular abstraction registry: `config.abstractions` picks which families to
-look for. The identify prompt, the kept candidate kinds, and the symbolic
-analyzers all narrow to the active families; kind maps derive from the registry.
+"""Modular abstraction registry: `config.abstractions` picks which families.
+
+Covered:
+- the default registry is every family; `select` narrows to the named families
+  and fails safe (empty / all-unknown -> all);
+- the kind->target and whole-crate maps derive from the registry;
+- the identify prompt narrows to exactly the active families' kinds/detail;
+- with only `containers` active, a `tagged_union` candidate is dropped and the
+  symbolic analyzer for the inactive family is skipped.
+
+NOT covered (by design): no backend or live run — this exercises only the pure
+assembly/selection logic over the registry (prompt text, kept kinds, active
+analyzers). Backend behavior lives in the per-backend / per-family tests.
 """
 
 from __future__ import annotations
+
+import pytest
 
 import claude_abstraction_recovery as claude
 import common
@@ -30,6 +42,22 @@ def test_kind_maps_derived_from_registry() -> None:
     assert common.KIND_TARGET["vec"] == "Vec"
     assert common.KIND_TARGET["tagged_union"] == "enum"
     assert common.WHOLE_CRATE_KINDS == frozenset({"tagged_union"})
+
+
+def test_candidates_from_json_rejects_missing_or_unknown_kind() -> None:
+    # a well-formed candidate naming a registered kind parses
+    ok = common.candidates_from_json(
+        '[{"file": "a.rs", "function": "f", "kind": "vec"}]', 1
+    )
+    assert ok and ok[0].kind == "vec"
+    # NO explicit kind -> error (never silently defaulted to vec / containers)
+    with pytest.raises(common.BackendError):
+        common.candidates_from_json('[{"file": "a.rs", "function": "f"}]', 1)
+    # a kind outside every registered family -> error
+    with pytest.raises(common.BackendError):
+        common.candidates_from_json(
+            '[{"file": "a.rs", "function": "f", "kind": "treap"}]', 1
+        )
 
 
 def test_identify_prompt_narrows_to_active_families() -> None:

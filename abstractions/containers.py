@@ -50,7 +50,15 @@ A public struct FIELD that exposes the backing pointer or capacity (e.g.
 it to the new collection after each change --
 `(*p).data = v.as_mut_ptr(); (*p).alloced = v.capacity() as _;`. A `Vec` holds
 its elements contiguously in logical order, so a dynamic array or stack
-recovers cleanly this way."""
+recovers cleanly this way.
+
+The rows above are the COMMON mappings, not a closed set. If you find a
+hand-rolled structure that a different Rust std collection (or std type) models
+better than anything listed, still REPORT it: pick the CLOSEST `kind` from the
+table and name the exact target you intend in the `description` (e.g.
+"ring buffer -> prefer `VecDeque`"). The goal is idiomatic Rust, not matching
+this table -- the kind only routes the transform; the description carries your
+real target."""
 
 MODULE = Abstraction(
     name="containers",

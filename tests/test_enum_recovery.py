@@ -1,6 +1,18 @@
 """Tests for tagged-union -> enum recovery (identify kind + transform routing).
 
-The backend runners are stubbed to capture the prompt, so no CLI/LLM runs.
+Covered:
+- the enums family is registered with the right target + whole-crate flag
+  (`tagged_union` -> `enum`, agentic-only);
+- the identify prompt advertises `tagged_union` and candidates parse from JSON;
+- transform routing picks the enum prompt for `tagged_union` and the collection
+  prompt for a container kind (claude + opencode);
+- the single-shot `llm` backend DECLINES `tagged_union` (whole-crate migration);
+- a symbolic finder's hints merge into the candidate list.
+
+NOT covered (by design): no real CLI/LLM runs — the backend runners are stubbed
+to capture the assembled prompt. Correctness of the actual enum rewrite (the
+whole-crate ripple, `cargo build`, and test-vector equivalence) is a
+pipeline-level concern verified by the orchestrator, not here.
 """
 
 from __future__ import annotations
@@ -17,7 +29,9 @@ from common import Candidate
 
 
 def _cand(kind: str) -> Candidate:
-    return Candidate(kind=kind, file="src/node.rs", function="new_node", description="AST node")
+    return Candidate(
+        kind=kind, file="src/node.rs", function="new_node", description="AST node"
+    )
 
 
 def test_kind_target_and_whole_crate_set() -> None:
@@ -100,7 +114,9 @@ def test_symbolic_tagged_union_merge(tmp_path, monkeypatch) -> None:
 
     src, dst = _project(tmp_path)
     container = Candidate(kind="vec", file="a.rs", function="f", description="c")
-    tu = Candidate(kind="tagged_union", file="codegen.rs", function="Node", description="tu")
+    tu = Candidate(
+        kind="tagged_union", file="codegen.rs", function="Node", description="tu"
+    )
     monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [container])
     monkeypatch.setattr(main, "find_tagged_unions", lambda *a, **k: [tu])
     monkeypatch.setattr(main, "validate", lambda p: (True, ""))
@@ -116,7 +132,9 @@ def test_symbolic_tagged_union_merge(tmp_path, monkeypatch) -> None:
     }
 
     done.clear()
-    main.run_stage(env({"backend": "claude", "tagged_union_first": True, "max_candidates": 1}))
+    main.run_stage(
+        env({"backend": "claude", "tagged_union_first": True, "max_candidates": 1})
+    )
     assert done == ["tagged_union"]  # the big AST wins when prioritized
 
     done.clear()

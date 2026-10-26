@@ -35,6 +35,7 @@ from common import (
     candidates_from_json,
     identify_prompt,
 )
+from telemetry import Telemetry
 
 # Same agentic transform/repair prompts as the claude backend (they describe the
 # task, not the agent); kept local so the two backends can diverge if needed.
@@ -128,19 +129,16 @@ def _run_opencode(
     return "".join(texts)
 
 
-# accumulated across all opencode calls (shapes match the stage_output contract)
-_USAGE: dict[str, Any] = {
-    "calls": 0,
-    "input_tokens": 0,
-    "cached_input_tokens": 0,
-    "cached_write_tokens": 0,
-    "output_tokens": 0,
-    "reasoning_tokens": 0,
-    "cost_usd": 0.0,
-}
-_MODELS: dict[str, str] = {}  # model id -> provider
-_PROMPTS: list[dict[str, Any]] = []
-_PROMPT_VERSION = {"identify": IDENTIFY_VERSION, "transform": 4, "repair": 2}
+# Self-reporting totals. The common {models, usage, prompts} accumulation lives
+# in telemetry.Telemetry; opencode also tracks a cache-write / reasoning split
+# (extra_usage), folded in by _account_step.
+_TELEMETRY = Telemetry(
+    provider="openai",
+    default_model="opencode",
+    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 4, "repair": 2},
+    extra_usage=("cached_write_tokens", "reasoning_tokens"),
+)
+_USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
 
 
 def _account_step(part: dict[str, Any]) -> None:
@@ -160,20 +158,13 @@ def _account_step(part: dict[str, Any]) -> None:
 
 
 def _account(kind: str, model: str) -> None:
-    _USAGE["calls"] += 1
-    _MODELS[model] = "openai"
-    _PROMPTS.append({"id": kind, "version": _PROMPT_VERSION.get(kind, 1)})
-
-
-def _models() -> list[dict[str, str]]:
-    if not _MODELS:
-        return [{"provider": "openai", "model": "opencode"}]
-    return [{"provider": prov, "model": name} for name, prov in _MODELS.items()]
+    _TELEMETRY.account_call(kind)
+    _TELEMETRY.record_model(model)
 
 
 def tail() -> dict[str, Any]:
     """Models / usage / prompts for the output envelope."""
-    return {"models": _models(), "usage": _USAGE, "prompts": _PROMPTS}
+    return _TELEMETRY.tail()
 
 
 def extra_metadata() -> dict[str, Any]:

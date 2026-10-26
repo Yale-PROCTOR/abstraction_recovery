@@ -1,6 +1,18 @@
-"""llm backend: identify parsing, file-scoped transform/repair writes, and
-code-block extraction — with the OpenAI round-trip (`_chat`) stubbed, so no
-network, API key, or cargo is needed."""
+"""llm (single-shot OpenAI) backend.
+
+Covered:
+- code-block extraction variants (fenced rust / fenced plain / unfenced source /
+  prose-with-no-code raises);
+- identify parses candidates from the JSON reply, and returns [] when the crate
+  has no `.rs` files;
+- transform and repair write the rewritten/fixed file to disk;
+- a transform targeting a missing file raises;
+- `_chat` raises when `OPENAI_API_KEY` is unset.
+
+NOT covered (by design): the OpenAI round-trip (`_chat`) is stubbed, so no
+network / API key / real model output, and the retry-on-5xx/backoff path is not
+exercised. Whole-crate declines live in the per-family tests; compile/vector
+correctness is a pipeline-level concern."""
 
 from pathlib import Path
 

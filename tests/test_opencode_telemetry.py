@@ -1,8 +1,16 @@
-"""The opencode backend's per-step accounting must capture the FULL billing
-split — fresh input, cache read, cache write, output, and reasoning — so a
-from-token cost recompute reconciles with the reported `cost_usd`. Cache-write
-and reasoning tokens were previously dropped, which made the token breakdown
-undercount (the cost itself was always correct, summed from the step `cost`)."""
+"""The opencode backend's per-step token accounting.
+
+Covered:
+- `_account_step` captures the FULL billing split — fresh input, cache read,
+  cache write, output, and reasoning (cache-write + reasoning were previously
+  dropped, undercounting the breakdown; cost was always correct);
+- a from-token cost recompute at the known gpt-5.6 rates reconciles with the
+  summed step cost;
+- `tail()["usage"]` exposes the cache-write + reasoning fields.
+
+NOT covered (by design): the opencode CLI run and its JSONL event stream are
+not exercised end-to-end — only `_account_step` folding a crafted event. The
+identify/transform/repair flow lives in the enums/etc. family tests."""
 
 import opencode_abstraction_recovery as oc
 

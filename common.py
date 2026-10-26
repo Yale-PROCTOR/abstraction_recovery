@@ -47,6 +47,12 @@ KIND_TARGET: dict[str, str] = base.kind_target_map(list(REGISTRY))
 #: the single-shot ``llm`` backend declines them).
 WHOLE_CRATE_KINDS: frozenset[str] = base.whole_crate_kinds(list(REGISTRY))
 
+#: every candidate kind across ALL registered families (not config-scoped). A
+#: candidate whose ``kind`` is outside this set -- or that names no kind at all --
+#: is a malformed identify reply, NOT something to silently default to a
+#: container / ``Vec`` (see ``candidates_from_json``).
+ALL_KINDS: frozenset[str] = base.active_kinds(list(REGISTRY))
+
 #: bump when any family's prompt wording changes. v10 and earlier were a single
 #: monolithic prompt; v11 is the same content assembled from the modular registry.
 IDENTIFY_VERSION = 11
@@ -116,18 +122,39 @@ def extract_json_array(text: str) -> list[dict[str, Any]]:
 
 
 def candidates_from_json(text: str, limit: int) -> list[Candidate]:
-    """Parse a model reply into at most ``limit`` well-formed Candidates."""
+    """Parse a model reply into at most ``limit`` well-formed Candidates.
+
+    A candidate MUST name a ``kind`` from a registered family. The identify
+    prompt lists the exact kinds to use, so a MISSING or UNRECOGNIZED ``kind`` is
+    a malformed reply and raises ``BackendError`` -- we never silently default it
+    to a container / ``Vec``, which could mis-transform a structure into the
+    wrong Rust type and still compile. (A kind that is a real family but inactive
+    this run is kept here and dropped later by ``run_stage``'s active-kind
+    filter.)"""
     out: list[Candidate] = []
     for item in extract_json_array(text)[:limit]:
-        if isinstance(item, dict) and item.get("file") and item.get("function"):
-            out.append(
-                Candidate(
-                    kind=str(item.get("kind", "vec")),
-                    file=str(item["file"]),
-                    function=str(item["function"]),
-                    description=str(item.get("description", "")),
-                )
+        if not (isinstance(item, dict) and item.get("file") and item.get("function")):
+            continue
+        where = f"{item.get('file')}:{item.get('function')}"
+        kind = str(item.get("kind") or "").strip()
+        if not kind:
+            raise BackendError(
+                f"identify candidate {where} has no 'kind'; a kind is required "
+                f"(one of {sorted(ALL_KINDS)})"
             )
+        if kind not in ALL_KINDS:
+            raise BackendError(
+                f"identify candidate {where} has unrecognized kind {kind!r}; "
+                f"expected one of {sorted(ALL_KINDS)}"
+            )
+        out.append(
+            Candidate(
+                kind=kind,
+                file=str(item["file"]),
+                function=str(item["function"]),
+                description=str(item.get("description", "")),
+            )
+        )
     return out
 
 

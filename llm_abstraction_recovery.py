@@ -36,6 +36,7 @@ from common import (
     candidates_from_json,
     identify_prompt,
 )
+from telemetry import Telemetry
 
 
 class LlmError(BackendError):
@@ -48,37 +49,28 @@ _DEFAULT_MODEL = "gpt-4o"
 _IDENTIFY_CHAR_BUDGET = 120_000
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 
-# accumulated across all calls, for self-reporting (same shape as the claude
-# backend). OpenAI doesn't return a dollar cost, so cost_usd stays 0.0.
-_USAGE: dict[str, Any] = {
-    "calls": 0,
-    "input_tokens": 0,
-    "cached_input_tokens": 0,
-    "output_tokens": 0,
-    "cost_usd": 0.0,
-}
-_MODELS: dict[str, str] = {}
-_PROMPTS: list[dict[str, Any]] = []
-_PROMPT_VERSION = {
-    "identify": IDENTIFY_VERSION,
-    "transform": 2,
-    "repair": 1,
-    "refine": 1,
-}
+# Self-reporting totals. The common {models, usage, prompts} accumulation lives
+# in telemetry.Telemetry; only the OpenAI usage-block folding is here. OpenAI
+# doesn't return a dollar cost, so cost_usd stays 0.0.
+_TELEMETRY = Telemetry(
+    provider="openai",
+    default_model=_DEFAULT_MODEL,
+    prompt_versions={
+        "identify": IDENTIFY_VERSION,
+        "transform": 2,
+        "repair": 1,
+        "refine": 1,
+    },
+)
+_USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
 
 
 def tail() -> dict[str, Any]:
-    return {"models": _models(), "usage": _USAGE, "prompts": _PROMPTS}
+    return _TELEMETRY.tail()
 
 
 def extra_metadata() -> dict[str, Any]:
     return {"llm_calls": _USAGE["calls"]}
-
-
-def _models() -> list[dict[str, str]]:
-    if not _MODELS:
-        return [{"provider": "openai", "model": _DEFAULT_MODEL}]
-    return [{"provider": prov, "model": name} for name, prov in _MODELS.items()]
 
 
 def _model(config: dict[str, Any]) -> str:
@@ -145,14 +137,13 @@ def _chat(
 
 
 def _account(kind: str, body: dict[str, Any]) -> None:
-    _USAGE["calls"] += 1
+    _TELEMETRY.account_call(kind)
     usage = body.get("usage") or {}
     _USAGE["input_tokens"] += int(usage.get("prompt_tokens", 0) or 0)
     _USAGE["output_tokens"] += int(usage.get("completion_tokens", 0) or 0)
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
     _USAGE["cached_input_tokens"] += int(cached or 0)
-    _MODELS[str(body.get("model", _DEFAULT_MODEL))] = "openai"
-    _PROMPTS.append({"id": kind, "version": _PROMPT_VERSION.get(kind, 1)})
+    _TELEMETRY.record_model(body.get("model", _DEFAULT_MODEL))
 
 
 def _extract_code(text: str) -> str:
@@ -286,9 +277,7 @@ def identify_candidates(
         parts.append(chunk)
         used += len(chunk)
 
-    user = (
-        identify_prompt(config, limit) + "\n\nThe crate's source:\n" + "".join(parts)
-    )
+    user = identify_prompt(config, limit) + "\n\nThe crate's source:\n" + "".join(parts)
     reply = _chat(
         "You are a careful Rust code reviewer. Reply with ONLY the requested JSON.",
         user,
