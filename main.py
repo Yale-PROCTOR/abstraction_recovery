@@ -2,13 +2,15 @@
 """Abstraction recovery stage — entry point + shared orchestration.
 
 Identifies a minimal set of C-idiom data structures in a C2Rust+CRAT project
-and transforms them into idiomatic Rust std collections, with a bounded
-cargo-build repair loop and fail-open semantics.
+and transforms them into idiomatic Rust abstractions (std collections, and
+data-carrying `enum`s for tagged unions), with a bounded cargo-build repair
+loop and fail-open semantics.
 
 The identify / transform / repair work is done by a pluggable BACKEND, chosen
 by `config.backend`:
   - "claude" (default): the Claude Code agentic CLI — claude_abstraction_recovery.py
-  - "llm": a single-prompt LLM loop — llm_abstraction_recovery.py
+  - "opencode": an agentic OpenAI/GPT CLI (OpenCode) — opencode_abstraction_recovery.py
+  - "llm": a single-prompt OpenAI/GPT loop — llm_abstraction_recovery.py
 
 This module owns only the backend-independent orchestration: fail-open, the
 copy-input -> transform -> validate -> repair loop, and the output envelope.
@@ -37,6 +39,8 @@ from common import (
     STAGE_VERSION,
     BackendError,
     Candidate,
+    active_modules,
+    find_tagged_unions,
     validate,
 )
 
@@ -113,8 +117,35 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     candidates: list[Candidate] = []
     applied: list[dict[str, str]] = []
     give_up = ""
+    # Which abstraction families to look for (modular; config.abstractions,
+    # default all). Narrows the identify prompt (via the backend) and the kinds
+    # we keep / the symbolic analyzers we run.
+    active = active_modules(config)
+    active_kinds = {k for m in active for k in m.kinds}
+    enums_active = any(m.name == "enums" for m in active)
+
     try:
         candidates = backend.identify_candidates(src, manifest, config)
+        # Drop any candidate whose kind isn't in an active family (the model may
+        # volunteer kinds we didn't ask for).
+        candidates = [c for c in candidates if c.kind in active_kinds]
+        max_candidates = int(config.get("max_candidates", 1))
+        # Symbolic fat-struct tagged-union detection (only when `enums` is active):
+        # the LLM scan reliably misses the large AST/IR node in a big crate, so
+        # merge in deterministic candidates it can't overlook. `tagged_union_first`
+        # prioritizes them (for an enum-focused run); off by default to preserve
+        # container runs.
+        if enums_active and config.get("symbolic_tagged_union", True):
+            symbolic = find_tagged_unions(src, limit=max_candidates)
+            if symbolic:
+                seen = {(c.file, c.function) for c in symbolic}
+                llm = [c for c in candidates if (c.file, c.function) not in seen]
+                merged = (
+                    symbolic + llm
+                    if config.get("tagged_union_first")
+                    else llm + symbolic
+                )
+                candidates = merged[:max_candidates]
         if not candidates:
             return {
                 **base,

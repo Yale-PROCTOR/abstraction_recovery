@@ -27,17 +27,18 @@ from pathlib import Path
 from typing import Any
 
 from common import (
-    IDENTIFY_PROMPT,
     IDENTIFY_VERSION,
-    KIND_TARGET,
     BackendError,
     Candidate,
+    agentic_transform_prompt,
     candidates_from_json,
+    identify_prompt,
 )
+from telemetry import Telemetry
 
-# Same agentic transform/repair prompts as the claude backend (they describe the
-# task, not the agent); kept local so the two backends can diverge if needed.
-from claude_abstraction_recovery import _REPAIR_PROMPT, _TRANSFORM_PROMPT
+# The repair prompt is backend-agnostic and shared with the claude backend; the
+# per-family transform prompts come from the registry via agentic_transform_prompt.
+from claude_abstraction_recovery import _REPAIR_PROMPT
 
 
 class OpencodeError(BackendError):
@@ -127,44 +128,42 @@ def _run_opencode(
     return "".join(texts)
 
 
-# accumulated across all opencode calls (shapes match the stage_output contract)
-_USAGE: dict[str, Any] = {
-    "calls": 0,
-    "input_tokens": 0,
-    "cached_input_tokens": 0,
-    "output_tokens": 0,
-    "cost_usd": 0.0,
-}
-_MODELS: dict[str, str] = {}  # model id -> provider
-_PROMPTS: list[dict[str, Any]] = []
-_PROMPT_VERSION = {"identify": IDENTIFY_VERSION, "transform": 4, "repair": 2}
+# Self-reporting totals. The common {models, usage, prompts} accumulation lives
+# in telemetry.Telemetry; opencode also tracks a cache-write / reasoning split
+# (extra_usage), folded in by _account_step.
+_TELEMETRY = Telemetry(
+    provider="openai",
+    default_model="opencode",
+    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 4, "repair": 2},
+    extra_usage=("cached_write_tokens", "reasoning_tokens"),
+)
+_USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
 
 
 def _account_step(part: dict[str, Any]) -> None:
     """Fold one `step_finish` event's tokens/cost into the running totals."""
     tokens = part.get("tokens") or {}
     cache = tokens.get("cache") or {}
+    # Full billing-category split so a from-token cost recompute reconciles with
+    # cost_usd: fresh `input` + cache `write` bill at the input rate, cache
+    # `read` at the discounted cached rate, `output` + `reasoning` at the output
+    # rate. Mirrors the test-infrastructure opencode agent's token accounting.
     _USAGE["input_tokens"] += int(tokens.get("input", 0) or 0)
     _USAGE["cached_input_tokens"] += int(cache.get("read", 0) or 0)
+    _USAGE["cached_write_tokens"] += int(cache.get("write", 0) or 0)
     _USAGE["output_tokens"] += int(tokens.get("output", 0) or 0)
+    _USAGE["reasoning_tokens"] += int(tokens.get("reasoning", 0) or 0)
     _USAGE["cost_usd"] += float(part.get("cost", 0.0) or 0.0)
 
 
 def _account(kind: str, model: str) -> None:
-    _USAGE["calls"] += 1
-    _MODELS[model] = "openai"
-    _PROMPTS.append({"id": kind, "version": _PROMPT_VERSION.get(kind, 1)})
-
-
-def _models() -> list[dict[str, str]]:
-    if not _MODELS:
-        return [{"provider": "openai", "model": "opencode"}]
-    return [{"provider": prov, "model": name} for name, prov in _MODELS.items()]
+    _TELEMETRY.account_call(kind)
+    _TELEMETRY.record_model(model)
 
 
 def tail() -> dict[str, Any]:
     """Models / usage / prompts for the output envelope."""
-    return {"models": _models(), "usage": _USAGE, "prompts": _PROMPTS}
+    return _TELEMETRY.tail()
 
 
 def extra_metadata() -> dict[str, Any]:
@@ -177,7 +176,7 @@ def identify_candidates(
 ) -> list[Candidate]:
     limit = int(config.get("max_candidates", 1))
     model = _model(config)
-    prompt = IDENTIFY_PROMPT.format(max=limit)
+    prompt = identify_prompt(config, limit)
     text = _run_opencode(prompt, project, model=model, timeout=300)
     _account("identify", model)
     return candidates_from_json(text, limit)
@@ -189,11 +188,8 @@ def transform_candidate(
     manifest: dict[str, Any],
     config: dict[str, Any],
 ) -> None:
-    target = KIND_TARGET.get(candidate.kind, "Vec")
     model = _model(config)
-    prompt = _TRANSFORM_PROMPT.format(
-        function=candidate.function, file=candidate.file, target=target
-    )
+    prompt = agentic_transform_prompt(candidate)
     _run_opencode(prompt, project, model=model, timeout=900)
     _account("transform", model)
 

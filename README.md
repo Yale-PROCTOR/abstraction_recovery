@@ -1,31 +1,37 @@
 # abstraction_recovery
 
 A PROCTOR pipeline stage that replaces C-idiom data structures in a
-C2Rust + CRAT translation with idiomatic Rust abstractions, driven by the
-**Claude Code** CLI. It recovers a minimal set of hand-written C data
-structures into Rust standard-library collections.
+C2Rust + CRAT translation with idiomatic Rust abstractions. It recovers a
+minimal set of hand-written C idioms — std-collection data structures and
+tagged-union `enum`s — through a pluggable backend (Claude Code, OpenCode, or
+a single-shot OpenAI/GPT loop).
 
-Covered data structures → Rust target (per the design doc, §3.1
-"Abstraction Recovery"):
+Covered idioms → Rust target (per the design doc, §3.1 "Abstraction Recovery"):
 
-| C-idiom data structure | Rust target |
-| --- | --- |
-| growable/dynamic array, manual stack (LIFO) | `Vec` |
-| queue, deque, ring / circular buffer | `VecDeque` |
-| singly / doubly linked list | `Vec` / `VecDeque` |
-| hash table / hash map | `HashMap` |
-| hash set | `HashSet` |
-| priority queue / binary heap | `BinaryHeap` |
-| ordered / balanced-BST map (AVL, red-black, …) | `BTreeMap` |
-| ordered / balanced-BST set | `BTreeSet` |
+| C-idiom | family | Rust target |
+| --- | --- | --- |
+| growable/dynamic array, manual stack (LIFO) | containers | `Vec` |
+| queue, deque, ring / circular buffer | containers | `VecDeque` |
+| singly / doubly linked list | containers | `Vec` / `VecDeque` |
+| hash table / hash map | containers | `HashMap` |
+| hash set | containers | `HashSet` |
+| priority queue / binary heap | containers | `BinaryHeap` |
+| ordered / balanced-BST map (AVL, red-black, …) | containers | `BTreeMap` |
+| ordered / balanced-BST set | containers | `BTreeSet` |
+| growable char / byte buffer, string builder | containers | `Vec<u8>` |
+| internal tagged union (`kind`/`type` + payload) | enums | data-carrying `enum` |
 
-(Memory pools, arenas, intrusive and self-referential structures — also in
-the design doc — are out of scope for this std-collection mapping.)
+Which families to look for is **modular** (`config.abstractions`, default all),
+and the container rows are the *common* mappings, not a closed set — a structure
+that fits a different std collection is still reported, with the closest `kind`
+and the real target named in its description. Memory pools, arenas, intrusive
+and self-referential structures remain out of scope.
 
 ## What it does
 
 Given a translated Rust crate (crat output, carrying `proctor.toml`), the
-stage:
+stage runs the steps below (the default `claude` backend is shown; `opencode`
+and `llm` follow the same identify → transform → validate → repair flow):
 
 1. **Identify** — runs `claude` (read-only) to survey the crate for a
    minimal set of well-contained hand-written data structures (from the
@@ -74,8 +80,9 @@ Produces `rust_project`. Self-reports `models`, `usage`, and `prompts`.
 
 | key | default | meaning |
 |---|---|---|
-| `backend` | `"claude"` | identify/transform/repair engine: `claude` \| `llm` |
-| `max_candidates` | `1` | max data structures to attempt (minimal) |
+| `backend` | `"claude"` | identify/transform/repair engine: `claude` \| `opencode` \| `llm` |
+| `abstractions` | all | families to look for: subset of `containers`, `enums` |
+| `max_candidates` | `1` | max idioms to attempt (minimal) |
 | `max_repair_iterations` | `3` | repair attempts per candidate |
 | `on_give_up` | `"skip"` | `skip` = fail-open (forward input) \| `fail` |
 
@@ -87,6 +94,9 @@ to a **backend** chosen by `config.backend`:
 
 - **`claude`** (default) — `claude_abstraction_recovery.py`, the Claude Code
   agentic CLI. The agent edits files and runs cargo itself.
+- **`opencode`** — `opencode_abstraction_recovery.py`, an agentic **OpenAI/GPT**
+  CLI (OpenCode). Same agentic contract as `claude` (the agent edits files and
+  runs cargo), but on an OpenAI model, so it needs only `OPENAI_API_KEY`.
 - **`llm`** — `llm_abstraction_recovery.py`, a single-prompt **OpenAI/GPT**
   loop: identify in one call, transform/repair as file-scoped single-shot
   calls driven by the shared cargo-build loop. Self-contained (stdlib
@@ -98,13 +108,20 @@ to a **backend** chosen by `config.backend`:
   `temperature=1` and don't honor `seed` deterministically — rely on the
   pipeline gate, not the prompt, to keep borderline recoveries safe.
 
-Shared, backend-independent pieces (candidate model, kind→collection map, the
-identify prompt, `cargo build` validation) live in `common.py`.
+Agentic-only families (a whole-crate type migration, e.g. tagged-union →
+`enum`) are declined by the single-shot `llm` backend; use `claude`/`opencode`
+for those.
+
+Shared, backend-independent pieces live in `common.py` — the candidate model,
+the modular family registry (`abstractions/`) that assembles the kind→target
+map and identify prompt, and `cargo build` validation — with the common
+`{models, usage, prompts}` self-reporting extracted into `telemetry.py`.
 
 ## Requirements
 
 - The `claude` backend needs `claude` (Claude Code CLI) on `PATH` and
-  `ANTHROPIC_API_KEY`. The `llm` backend needs an API key for its provider.
+  `ANTHROPIC_API_KEY`. The `opencode` backend needs the `opencode` CLI on
+  `PATH` and `OPENAI_API_KEY`. The `llm` backend needs `OPENAI_API_KEY`.
 
 ## Sandbox
 

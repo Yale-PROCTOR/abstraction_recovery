@@ -23,13 +23,14 @@ from pathlib import Path
 from typing import Any
 
 from common import (
-    IDENTIFY_PROMPT,
     IDENTIFY_VERSION,
-    KIND_TARGET,
     BackendError,
     Candidate,
+    agentic_transform_prompt,
     candidates_from_json,
+    identify_prompt,
 )
+from telemetry import Telemetry
 
 
 class ClaudeError(BackendError):
@@ -99,25 +100,20 @@ def _run_claude(
     return result  # type: ignore[no-any-return]
 
 
-# accumulated across all claude calls, for self-reporting (shapes match the
-# stage_output contract: usage fields, models[] and prompts[] objects)
-_USAGE: dict[str, Any] = {
-    "calls": 0,
-    "input_tokens": 0,
-    "cached_input_tokens": 0,
-    "output_tokens": 0,
-    "cost_usd": 0.0,
-}
-_MODELS: dict[str, str] = {}  # model name -> provider
-_PROMPTS: list[dict[str, Any]] = []
-_TURNS: dict[str, int] = {"n": 0}
-# Prompt versions (bump when a prompt changes). identify shared via common
-# (v3). transform v3: change ONLY the data structure's definition + usage.
-_PROMPT_VERSION = {"identify": IDENTIFY_VERSION, "transform": 4, "repair": 2}
+# Self-reporting totals (the common {models, usage, prompts} accumulation lives
+# in telemetry.Telemetry; only the claude-result token folding is here). Prompt
+# versions bump when a prompt changes; identify is shared via common.
+_TELEMETRY = Telemetry(
+    provider="anthropic",
+    default_model="claude-code",
+    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 4, "repair": 2},
+)
+_USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
+_TURNS: dict[str, int] = {"n": 0}  # agent turn count (claude-specific metadata)
 
 
 def _account(kind: str, prompt: str, result: dict[str, Any]) -> str:
-    _USAGE["calls"] += 1
+    _TELEMETRY.account_call(kind)
     _USAGE["cost_usd"] += float(result.get("total_cost_usd", 0.0) or 0.0)
     usage = result.get("usage") or {}
     _USAGE["input_tokens"] += int(usage.get("input_tokens", 0) or 0)
@@ -125,53 +121,19 @@ def _account(kind: str, prompt: str, result: dict[str, Any]) -> str:
     _USAGE["output_tokens"] += int(usage.get("output_tokens", 0) or 0)
     _TURNS["n"] += int(result.get("num_turns", 0) or 0)
     for model in result.get("modelUsage") or {}:
-        _MODELS[str(model)] = "anthropic"
-    _PROMPTS.append({"id": kind, "version": _PROMPT_VERSION.get(kind, 1)})
+        _TELEMETRY.record_model(model)
     return str(result.get("result", ""))
-
-
-def _models() -> list[dict[str, str]]:
-    if not _MODELS:
-        return [{"provider": "anthropic", "model": "claude-code"}]
-    return [{"provider": prov, "model": name} for name, prov in _MODELS.items()]
 
 
 def tail() -> dict[str, Any]:
     """Models / usage / prompts for the output envelope."""
-    return {"models": _models(), "usage": _USAGE, "prompts": _PROMPTS}
+    return _TELEMETRY.tail()
 
 
 def extra_metadata() -> dict[str, Any]:
     """Backend-specific success metadata: the agent turn count."""
     return {"turns": _TURNS["n"]}
 
-
-_TRANSFORM_PROMPT = """\
-In this Rust crate (C2Rust+CRAT output), replace the hand-written data
-structure that `{function}` in `{file}` belongs to with the idiomatic Rust
-collection `{target}`.
-
-Rules:
-- Preserve the EXACT public API: every `extern "C"` / `#[no_mangle]`
-  function keeps its signature and linkage. Callers must not notice.
-- Preserve observable behavior: the same results, ordering, and side
-  effects the test vectors check.
-- Back the structure with `{target}` and express its operations through
-  that collection's API; remove the now-dead hand-rolled allocation /
-  linking / hashing / balancing code it subsumes.
-- Do NOT introduce new `unsafe`. The only permitted unsafe is the minimum
-  required at the `extern "C"` boundary itself; express the collection's
-  operations through its SAFE std API. Do not retain raw pointers
-  (`*mut`/`*const`), `Box::into_raw`/`from_raw`, or `malloc`/`free` for
-  data the collection now owns.
-- Change ONLY this data structure: its type/definition and the code that
-  reads or writes it. Do NOT modify any other code, and do NOT "improve"
-  unrelated lines even if they look unidiomatic or unsafe -- leave the rest
-  byte-for-byte unchanged. Other pipeline stages own those; this keeps the
-  change small, reviewable, and cleanly attributable per stage.
-- The crate MUST still compile. Run `cargo build` and fix any errors you
-  introduce before finishing.
-"""
 
 _REPAIR_PROMPT = """\
 Your rewrite of `{function}` in `{file}` left the crate not compiling.
@@ -189,7 +151,7 @@ def identify_candidates(
     project: Path, manifest: dict[str, Any], config: dict[str, Any]
 ) -> list[Candidate]:
     limit = int(config.get("max_candidates", 1))
-    prompt = IDENTIFY_PROMPT.format(max=limit)
+    prompt = identify_prompt(config, limit)
     result = _run_claude(
         prompt, project, allowed_tools=_READ_TOOLS, max_turns=8, timeout=300
     )
@@ -203,10 +165,7 @@ def transform_candidate(
     manifest: dict[str, Any],
     config: dict[str, Any],
 ) -> None:
-    target = KIND_TARGET.get(candidate.kind, "Vec")
-    prompt = _TRANSFORM_PROMPT.format(
-        function=candidate.function, file=candidate.file, target=target
-    )
+    prompt = agentic_transform_prompt(candidate)
     result = _run_claude(
         prompt, project, allowed_tools=_EDIT_TOOLS, max_turns=30, timeout=900
     )

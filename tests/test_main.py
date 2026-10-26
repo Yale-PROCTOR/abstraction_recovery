@@ -1,8 +1,20 @@
-"""Fail-open contract for run_stage: a backend crash / max_turns, or a
-transform that won't validate, must NEVER leave partially-edited code behind —
-the stage drops its output dir and reports skipped so the orchestrator forwards
-the input crate. The backend's identify/transform/repair and `cargo build` are
-stubbed (run_stage dispatches to the backend module, so we patch it there)."""
+"""run_stage: the fail-open contract + the quality-descent loop.
+
+Covered:
+- fail-open — a backend crash / max_turns, or a transform that won't validate,
+  NEVER leaves partially-edited code behind: the stage drops its output dir and
+  reports `skipped` (or `failure` under `on_give_up=fail`) so the orchestrator
+  forwards the input crate; the success path keeps the output dir;
+- quality descent (M3) — the gate is off by default (no refine); when on, it
+  refines until clean, stops at `max_quality_iterations`, and reverts a refine
+  that breaks the build to the last building version;
+- quality panel (M2) — on success the symbolic panel is folded into the output
+  `metrics` / `metadata`.
+
+NOT covered (by design): all boundaries are stubbed — the backend module's
+identify/transform/repair, `cargo build` (`main.validate`), and the quality
+tool binaries (`quality.assess`). So no real CLI/LLM/cargo runs and no real
+metric computation; prompt content is covered by the per-family tests."""
 
 from pathlib import Path
 

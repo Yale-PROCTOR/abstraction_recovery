@@ -1,11 +1,16 @@
 """Shared, backend-independent pieces of the abstraction_recovery stage.
 
 The stage's identify/transform/repair work is done by a pluggable backend
-(``claude_abstraction_recovery`` today, a single-prompt ``llm_abstraction_recovery``
-next). This module holds what both backends and ``main`` need: the candidate
-model, the kind->collection map, the (shared) identify prompt, JSON extraction,
-and the cargo-build validation. Nothing here imports a backend or ``main``, so
-there are no import cycles.
+(``claude`` / ``opencode`` agentic, ``llm`` single-shot). This module holds what
+both backends and ``main`` need: the ``Candidate`` model, the kind->target map,
+the identify prompt, JSON extraction, cargo-build validation, and the symbolic
+finders.
+
+**Which abstractions to look for is modular.** Each recoverable family is an
+``abstractions`` module (``containers``, ``enums``, …) in ``REGISTRY``; the identify
+prompt and the kind maps are *assembled* from the active modules, chosen by
+``config.abstractions`` (default: all). Nothing here imports a backend or ``main``,
+so there are no import cycles.
 """
 
 from __future__ import annotations
@@ -13,137 +18,101 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from abstractions import base, containers, enums
+from abstractions.base import Abstraction, Candidate
+from abstractions.base import BackendError as BackendError  # re-export for callers
 
 STAGE_ID = "abstraction_recovery"
 STAGE_VERSION = "0.1.0"
 SCHEMA_VERSION = 1
 
-
-class BackendError(RuntimeError):
-    """Base for a backend's own failures (a claude CLI crash, an LLM/API
-    error). ``run_stage`` catches this to fail open — a backend failure must
-    never leave partially-edited code behind."""
+#: every registered abstraction family. Order = default identify-prompt order and
+#: default candidate priority. Add a family by adding its module here.
+REGISTRY: tuple[Abstraction, ...] = (containers.MODULE, enums.MODULE)
 
 
-@dataclass(frozen=True)
-class Candidate:
-    """A C-idiom implementation worth replacing with a Rust abstraction."""
-
-    kind: str
-    file: str
-    function: str
-    description: str
+def active_modules(config: dict[str, Any]) -> list[Abstraction]:
+    """The abstraction families active for this run (``config.abstractions``)."""
+    return base.select(list(REGISTRY), config)
 
 
-#: candidate ``kind`` -> the Rust std collection the transform targets.
-KIND_TARGET = {
-    "vec": "Vec",
-    "vecdeque": "VecDeque",
-    "hashmap": "HashMap",
-    "hashset": "HashSet",
-    "binaryheap": "BinaryHeap",
-    "btreemap": "BTreeMap",
-    "btreeset": "BTreeSet",
-    "bytebuf": "Vec<u8>",
-}
+#: candidate ``kind`` -> Rust target, unioned over ALL families (compat constant;
+#: unchanged by config). ``tagged_union`` -> ``enum``; the rest -> std collections.
+KIND_TARGET: dict[str, str] = base.kind_target_map(list(REGISTRY))
 
-#: shared across backends; bump when the survey wording changes. v5:
-#: principle-based (Ownership / Contract / Gap) + field-sync, now the single
-#: shared identify prompt for both the claude and llm backends. v6: also
-#: recognize a growable char/byte buffer / string builder -> Vec<u8>.
-IDENTIFY_VERSION = 6
+#: kinds whose recovery is a whole-crate, multi-file type migration (agentic-only;
+#: the single-shot ``llm`` backend declines them).
+WHOLE_CRATE_KINDS: frozenset[str] = base.whole_crate_kinds(list(REGISTRY))
 
-# The survey prompt is backend-independent -- both the agentic (claude) and the
-# single-prompt (llm) backends use it verbatim. It is deliberately NOT "when
-# unsure, skip": a single-shot call burns no turn budget and the pipeline gate
-# rejects any recovery that regresses the vectors, so the right posture is
-# "attempt clean textbook recoveries, decline only on a specific disqualifier".
-# The three disqualifiers (Ownership / Contract / Gap) come from the B03
-# benchmark report's root-cause taxonomy, stated case-agnostically.
-IDENTIFY_PROMPT = """\
-This Rust crate was produced by C2Rust + CRAT (automatic C->Rust
-translation), so it is raw, unsafe, C-idiom code -- and it often
-re-implements a well-known data structure by hand.
+#: every candidate kind across ALL registered families (not config-scoped). A
+#: candidate whose ``kind`` is outside this set -- or that names no kind at all --
+#: is a malformed identify reply, NOT something to silently default to a
+#: container / ``Vec`` (see ``candidates_from_json``).
+ALL_KINDS: frozenset[str] = base.active_kinds(list(REGISTRY))
 
-Find the single best self-contained C-style data structure that a Rust
-standard-library collection could replace WITHOUT changing the crate's
-`extern "C"` public API. Recognize these patterns and the `kind` to report:
+#: bump when any family's prompt wording changes. v10 and earlier were a single
+#: monolithic prompt; v11 is the same content assembled from the modular registry.
+IDENTIFY_VERSION = 11
 
-  - growable/dynamic array, manual stack (LIFO)      -> vec        (Vec)
-  - queue, deque, ring / circular buffer             -> vecdeque   (VecDeque)
-  - singly / doubly linked list                      -> vec  or  vecdeque
-  - hash table / hash map                            -> hashmap    (HashMap)
-  - hash set                                         -> hashset    (HashSet)
-  - priority queue / binary heap                     -> binaryheap (BinaryHeap)
-  - ordered / balanced-BST map (AVL, red-black, ...) -> btreemap   (BTreeMap)
-  - ordered / balanced-BST set                       -> btreeset   (BTreeSet)
-  - growable char / byte buffer, string builder      -> bytebuf    (Vec<u8>)
+#: default (all-families) identify template, kept as a ``.format(max=...)``-ready
+#: string for compatibility. Config-scoped assembly is ``identify_prompt()``.
+IDENTIFY_PROMPT: str = base.build_identify_template(list(REGISTRY))
 
-The last one: a hand-rolled `char *`/`uint8_t *` buffer with a length and a
-capacity, grown by `realloc` and written via `strcpy`/`memcpy`/`sprintf`
-(a "string builder" / dynamic byte buffer) recovers to `Vec<u8>` -- prefer
-`Vec<u8>` over `String` since the `extern "C"` API traffics in raw `char *` and
-NUL-terminated bytes, which `String`'s UTF-8 invariant makes awkward.
 
-A plain array / stack / queue / deque / hash table / hash set / priority queue
-/ ordered map / ordered set / byte buffer with a normal
-push/pop/get/insert/append-style API IS a good candidate -- REPORT it. Recovering it is the whole point, and a later
-verification step checks correctness, so you do NOT need to be certain the swap
-is perfect.
+def identify_prompt(config: dict[str, Any], limit: int) -> str:
+    """The identify prompt for this run: assembled from the active families and
+    formatted with the candidate ``limit``. Backends call this instead of
+    formatting ``IDENTIFY_PROMPT`` directly, so ``config.abstractions`` narrows what
+    the model is asked to look for."""
+    template = base.build_identify_template(active_modules(config))
+    return template.format(max=limit)
 
-A public struct FIELD that exposes the backing pointer or capacity (e.g.
-`data: *mut T`, `alloced`) is NOT a reason to decline: keep the field and sync
-it to the new collection after each change --
-`(*p).data = v.as_mut_ptr(); (*p).alloced = v.capacity() as _;`. A `Vec` holds
-its elements contiguously in logical order, so a dynamic array or stack
-recovers cleanly this way.
 
-Before reporting, apply three tests -- DECLINE (report nothing) if any clearly
-fails:
+def _module_for(candidate: Candidate) -> Abstraction:
+    """The family that owns ``candidate.kind``, or raise. An unknown / missing
+    kind is a malformed candidate (see ``candidates_from_json``), never silently
+    coerced to a default -- which could mis-transform a structure into the wrong
+    Rust type and still compile."""
+    mod = base.module_for_kind(list(REGISTRY), candidate.kind)
+    if mod is None:
+        raise BackendError(
+            f"candidate kind {candidate.kind!r} "
+            f"({candidate.file}:{candidate.function}) is not a registered "
+            f"abstraction family; expected one of {sorted(ALL_KINDS)}"
+        )
+    return mod
 
-  1. OWNERSHIP -- does the structure ALLOCATE and OWN its nodes/elements? A
-     normal tree, heap, list, or map that allocates its own nodes internally is
-     FINE -- report it (a balanced BST -> `BTreeMap`/`BTreeSet`, a heap ->
-     `BinaryHeap`). Being self-referential (nodes with next/prev/child pointers)
-     is NOT a disqualifier when the structure allocates and owns those nodes.
-     Decline ONLY when it owns NOTHING: a genuinely INTRUSIVE structure (the
-     link fields live in the CALLER's payload type and the structure allocates
-     nothing -- nodes reached by `container_of` from a member offset), an
-     allocator / memory pool / arena that hands back interior pointers into
-     memory it manages, or a function that returns the caller's own node/
-     address. A std collection owns and hides its storage, so only the
-     owns-nothing case is impossible.
 
-  2. CONTRACT -- does the public API's OBSERVABLE output pin the exact C
-     representation or a non-standard policy? Decline if it publishes the raw
-     backing array (a `*_get_buffer` / `*_raw` / `*_data` accessor, stale
-     capacity-sized slots included); if callers navigate internal NODES
-     (returns `*mut Node`, steps `list_next` / `->next`, inserts relative to a
-     node); if callers observe the internal ORDER of an implementation-ordered
-     store (a binary-heap array, a ring buffer's physical / wrapped slots); if
-     an iterator re-emits internal nodes; or if outputs encode non-standard
-     behavior (e.g. non-FIFO). A std collection lays memory out and orders
-     elements its own way.
+def _target_for(candidate: Candidate) -> str:
+    """The Rust target for a candidate's kind (vec->Vec, tagged_union->enum);
+    raises on an unregistered kind rather than defaulting."""
+    return _module_for(candidate).kind_target[candidate.kind]
 
-  3. GAP -- is there actually something to recover? Decline a Bloom filter or a
-     plain bit-table-over-integers (already idiomatic Rust), or any structure
-     whose defining behavior no std collection provides.
 
-Do NOT decline merely because a field exposes a pointer/capacity you can sync,
-because you are unsure whether the layout is tested, or because the code is
-unsafe C-idiom. If no disqualifier clearly applies, REPORT the best candidate
-and let verification decide.
+def agentic_transform_prompt(candidate: Candidate) -> str:
+    """The agentic (claude/opencode) transform prompt for a candidate, from the
+    family that owns its kind."""
+    mod = _module_for(candidate)
+    return mod.transform_agentic.format(
+        function=candidate.function, file=candidate.file, target=_target_for(candidate)
+    )
 
-Output ONLY a JSON array (no prose). Each item:
-{{"file": "<path relative to crate root>",
-  "function": "<a representative fn of the structure, or its core type's ctor>",
-  "kind": "<vec|vecdeque|hashmap|hashset|binaryheap|btreemap|btreeset|bytebuf>",
-  "description": "<one line: what it is and where>"}}
-No suitable candidate -> []. At most {max} items.
-"""
+
+def single_transform_prompt(candidate: Candidate, content: str) -> str | None:
+    """The single-shot (llm) transform prompt for a candidate, or None if the
+    owning family is agentic-only (a whole-crate migration, e.g. tagged_union)."""
+    mod = _module_for(candidate)
+    if mod.transform_single is None:
+        return None
+    return mod.transform_single.format(
+        function=candidate.function,
+        file=candidate.file,
+        target=_target_for(candidate),
+        content=content,
+    )
 
 
 def extract_json_array(text: str) -> list[dict[str, Any]]:
@@ -164,18 +133,39 @@ def extract_json_array(text: str) -> list[dict[str, Any]]:
 
 
 def candidates_from_json(text: str, limit: int) -> list[Candidate]:
-    """Parse a model reply into at most ``limit`` well-formed Candidates."""
+    """Parse a model reply into at most ``limit`` well-formed Candidates.
+
+    A candidate MUST name a ``kind`` from a registered family. The identify
+    prompt lists the exact kinds to use, so a MISSING or UNRECOGNIZED ``kind`` is
+    a malformed reply and raises ``BackendError`` -- we never silently default it
+    to a container / ``Vec``, which could mis-transform a structure into the
+    wrong Rust type and still compile. (A kind that is a real family but inactive
+    this run is kept here and dropped later by ``run_stage``'s active-kind
+    filter.)"""
     out: list[Candidate] = []
     for item in extract_json_array(text)[:limit]:
-        if isinstance(item, dict) and item.get("file") and item.get("function"):
-            out.append(
-                Candidate(
-                    kind=str(item.get("kind", "vec")),
-                    file=str(item["file"]),
-                    function=str(item["function"]),
-                    description=str(item.get("description", "")),
-                )
+        if not (isinstance(item, dict) and item.get("file") and item.get("function")):
+            continue
+        where = f"{item.get('file')}:{item.get('function')}"
+        kind = str(item.get("kind") or "").strip()
+        if not kind:
+            raise BackendError(
+                f"identify candidate {where} has no 'kind'; a kind is required "
+                f"(one of {sorted(ALL_KINDS)})"
             )
+        if kind not in ALL_KINDS:
+            raise BackendError(
+                f"identify candidate {where} has unrecognized kind {kind!r}; "
+                f"expected one of {sorted(ALL_KINDS)}"
+            )
+        out.append(
+            Candidate(
+                kind=kind,
+                file=str(item["file"]),
+                function=str(item["function"]),
+                description=str(item.get("description", "")),
+            )
+        )
     return out
 
 
@@ -193,3 +183,94 @@ def validate(project: Path) -> tuple[bool, str]:
     if build.returncode != 0:
         return False, f"build failed:\n{build.stderr[-3000:]}"
     return True, ""
+
+
+#: parent-repo symbolic finders, shelled by path like quality.py shells the
+#: metrics tools.
+_TOOLS_DIR = Path(__file__).resolve().parent.parent.parent / "tools"
+
+
+def _finder_bin(name: str) -> Path | None:
+    """Path to a built ``tools/<name>`` binary, building it on demand (stable
+    rust). Fail-open: None if the source is absent or the build fails."""
+    binp = _TOOLS_DIR / name / "target" / "release" / name
+    if binp.is_file():
+        return binp
+    tool_dir = _TOOLS_DIR / name
+    if not (tool_dir / "Cargo.toml").is_file():
+        return None
+    try:
+        subprocess.run(
+            ["cargo", "build", "--release"],
+            cwd=str(tool_dir),
+            capture_output=True,
+            text=True,
+            timeout=900,
+        )
+    except (subprocess.SubprocessError, OSError):
+        return None
+    return binp if binp.is_file() else None
+
+
+def _run_finder(
+    name: str, args: list[str], timeout_s: int = 120
+) -> list[dict[str, Any]]:
+    binp = _finder_bin(name)
+    if binp is None:
+        return []
+    try:
+        proc = subprocess.run(
+            [str(binp), *args], capture_output=True, text=True, timeout=timeout_s
+        )
+        if proc.returncode != 0:
+            return []
+        data = json.loads(proc.stdout)
+    except (subprocess.SubprocessError, json.JSONDecodeError, OSError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def find_tagged_unions(
+    project: Path, limit: int = 1, min_variants: int = 3
+) -> list[Candidate]:
+    """Symbolic tagged-union candidates an LLM identify scan reliably misses in a
+    big crate, from two deterministic finders:
+
+      - ``tagged_union_finder`` -- fat-struct unions (enum discriminant + typed
+        payload, e.g. an AST/IR node), impact-ranked;
+      - ``void_ptr_finder`` -- void*-based unions (``void*``+tag dispatch fns and
+        void* payload structs).
+
+    Returns up to ``limit`` ``tagged_union`` Candidates (fat-struct first, since
+    those are impact-ranked), deduped. Fail-open: empty if the tools are absent or
+    error -- the backend's own candidates still stand."""
+    out: list[Candidate] = []
+    seen: set[tuple[str, str]] = set()
+
+    def add(file: str, func: str, desc: str) -> None:
+        if file and func and (file, func) not in seen:
+            seen.add((file, func))
+            out.append(
+                Candidate(
+                    kind="tagged_union", file=file, function=func, description=desc
+                )
+            )
+
+    for it in _run_finder(
+        "tagged_union_finder",
+        ["--crate", str(project), "--min-variants", str(min_variants)],
+    ):
+        add(
+            str(it.get("file", "")),
+            str(it.get("type", "")),
+            f"tagged union {it.get('type')} ({it.get('discriminant_enum', '?')}, "
+            f"{it.get('variants', '?')} variants) -- symbolic",
+        )
+    for it in _run_finder("void_ptr_finder", ["--crate", str(project)]):
+        if it.get("kind") == "tagged_union":
+            add(
+                str(it.get("file", "")),
+                str(it.get("target", "")),
+                f"void* {it.get('shape', 'union')} -> enum -- symbolic",
+            )
+    return out[:limit]

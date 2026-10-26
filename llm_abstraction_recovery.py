@@ -28,13 +28,16 @@ from pathlib import Path
 from typing import Any
 
 from common import (
-    IDENTIFY_PROMPT,
     IDENTIFY_VERSION,
     KIND_TARGET,
+    WHOLE_CRATE_KINDS,
     BackendError,
     Candidate,
     candidates_from_json,
+    identify_prompt,
+    single_transform_prompt,
 )
+from telemetry import Telemetry
 
 
 class LlmError(BackendError):
@@ -47,37 +50,28 @@ _DEFAULT_MODEL = "gpt-4o"
 _IDENTIFY_CHAR_BUDGET = 120_000
 _RETRY_STATUS = {429, 500, 502, 503, 504}
 
-# accumulated across all calls, for self-reporting (same shape as the claude
-# backend). OpenAI doesn't return a dollar cost, so cost_usd stays 0.0.
-_USAGE: dict[str, Any] = {
-    "calls": 0,
-    "input_tokens": 0,
-    "cached_input_tokens": 0,
-    "output_tokens": 0,
-    "cost_usd": 0.0,
-}
-_MODELS: dict[str, str] = {}
-_PROMPTS: list[dict[str, Any]] = []
-_PROMPT_VERSION = {
-    "identify": IDENTIFY_VERSION,
-    "transform": 2,
-    "repair": 1,
-    "refine": 1,
-}
+# Self-reporting totals. The common {models, usage, prompts} accumulation lives
+# in telemetry.Telemetry; only the OpenAI usage-block folding is here. OpenAI
+# doesn't return a dollar cost, so cost_usd stays 0.0.
+_TELEMETRY = Telemetry(
+    provider="openai",
+    default_model=_DEFAULT_MODEL,
+    prompt_versions={
+        "identify": IDENTIFY_VERSION,
+        "transform": 2,
+        "repair": 1,
+        "refine": 1,
+    },
+)
+_USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
 
 
 def tail() -> dict[str, Any]:
-    return {"models": _models(), "usage": _USAGE, "prompts": _PROMPTS}
+    return _TELEMETRY.tail()
 
 
 def extra_metadata() -> dict[str, Any]:
     return {"llm_calls": _USAGE["calls"]}
-
-
-def _models() -> list[dict[str, str]]:
-    if not _MODELS:
-        return [{"provider": "openai", "model": _DEFAULT_MODEL}]
-    return [{"provider": prov, "model": name} for name, prov in _MODELS.items()]
 
 
 def _model(config: dict[str, Any]) -> str:
@@ -144,14 +138,13 @@ def _chat(
 
 
 def _account(kind: str, body: dict[str, Any]) -> None:
-    _USAGE["calls"] += 1
+    _TELEMETRY.account_call(kind)
     usage = body.get("usage") or {}
     _USAGE["input_tokens"] += int(usage.get("prompt_tokens", 0) or 0)
     _USAGE["output_tokens"] += int(usage.get("completion_tokens", 0) or 0)
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens", 0)
     _USAGE["cached_input_tokens"] += int(cached or 0)
-    _MODELS[str(body.get("model", _DEFAULT_MODEL))] = "openai"
-    _PROMPTS.append({"id": kind, "version": _PROMPT_VERSION.get(kind, 1)})
+    _TELEMETRY.record_model(body.get("model", _DEFAULT_MODEL))
 
 
 def _extract_code(text: str) -> str:
@@ -176,35 +169,6 @@ _TRANSFORM_SYS = (
     "output only the complete rewritten file in a single ```rust code block, "
     "with no explanation."
 )
-
-_TRANSFORM_USER = """\
-Replace the hand-written data structure that `{function}` in `{file}` belongs
-to with the idiomatic Rust collection `{target}`.
-
-Rules:
-- Preserve the EXACT public API: every `extern "C"` / `#[no_mangle]` function
-  keeps its signature and linkage. Callers must not notice.
-- Preserve observable behavior: the same results, ordering, and side effects.
-- Back the structure with `{target}` and express its operations through that
-  collection's API; remove the now-dead hand-rolled allocation / linking /
-  hashing / balancing code it subsumes.
-- Do NOT introduce new `unsafe`. The only permitted unsafe is the minimum
-  required at the `extern "C"` boundary itself; express the collection's
-  operations through its SAFE std API. Do not retain raw pointers
-  (`*mut`/`*const`), `Box::into_raw`/`from_raw`, or `malloc`/`free` for data
-  the collection now owns.
-- Change ONLY this data structure: its type/definition and the code that reads
-  or writes it. Do NOT modify unrelated code, and do NOT "improve" unrelated
-  lines even if they look unidiomatic or unsafe.
-- The file MUST still compile as part of the crate.
-
-Current contents of `{file}`:
-```rust
-{content}
-```
-
-Output the COMPLETE rewritten contents of `{file}` and NOTHING else.
-"""
 
 _REPAIR_SYS = _TRANSFORM_SYS
 
@@ -285,9 +249,7 @@ def identify_candidates(
         parts.append(chunk)
         used += len(chunk)
 
-    user = (
-        IDENTIFY_PROMPT.format(max=limit) + "\n\nThe crate's source:\n" + "".join(parts)
-    )
+    user = identify_prompt(config, limit) + "\n\nThe crate's source:\n" + "".join(parts)
     reply = _chat(
         "You are a careful Rust code reviewer. Reply with ONLY the requested JSON.",
         user,
@@ -303,23 +265,22 @@ def transform_candidate(
     manifest: dict[str, Any],
     config: dict[str, Any],
 ) -> None:
-    target = KIND_TARGET.get(candidate.kind, "Vec")
+    if candidate.kind in WHOLE_CRATE_KINDS:
+        raise LlmError(
+            f"'{candidate.kind}' recovery is a whole-crate migration that the "
+            "single-shot llm backend cannot do; use an agentic backend "
+            "(opencode / claude)"
+        )
     path = project / candidate.file
     if not path.is_file():
         raise LlmError(f"candidate file not found: {candidate.file}")
     content = path.read_text(encoding="utf-8", errors="replace")
-    reply = _chat(
-        _TRANSFORM_SYS,
-        _TRANSFORM_USER.format(
-            function=candidate.function,
-            file=candidate.file,
-            target=target,
-            content=content,
-        ),
-        kind="transform",
-        config=config,
-        timeout=600,
-    )
+    user = single_transform_prompt(candidate, content)
+    if user is None:  # agentic-only family without a single-shot prompt
+        raise LlmError(
+            f"'{candidate.kind}' has no single-shot transform; use an agentic backend"
+        )
+    reply = _chat(_TRANSFORM_SYS, user, kind="transform", config=config, timeout=600)
     path.write_text(_extract_code(reply) + "\n", encoding="utf-8")
 
 

@@ -1,0 +1,135 @@
+"""Modular abstraction registry: `config.abstractions` picks which families.
+
+Covered:
+- the default registry is every family; `select` narrows to the named families
+  and fails safe (empty / all-unknown -> all);
+- the kind->target and whole-crate maps derive from the registry;
+- the identify prompt narrows to exactly the active families' kinds/detail;
+- with only `containers` active, a `tagged_union` candidate is dropped and the
+  symbolic analyzer for the inactive family is skipped.
+
+NOT covered (by design): no backend or live run — this exercises only the pure
+assembly/selection logic over the registry (prompt text, kept kinds, active
+analyzers). Backend behavior lives in the per-backend / per-family tests.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+import claude_abstraction_recovery as claude
+import common
+import main
+from common import Candidate
+
+
+def test_registry_default_is_all() -> None:
+    assert [m.name for m in common.active_modules({})] == ["containers", "enums"]
+
+
+def test_select_narrows_and_fails_safe() -> None:
+    assert [
+        m.name for m in common.active_modules({"abstractions": ["containers"]})
+    ] == ["containers"]
+    # unknown names -> fail-safe to all (never an empty scan)
+    assert [m.name for m in common.active_modules({"abstractions": ["nope"]})] == [
+        "containers",
+        "enums",
+    ]
+
+
+def test_kind_maps_derived_from_registry() -> None:
+    assert common.KIND_TARGET["vec"] == "Vec"
+    assert common.KIND_TARGET["tagged_union"] == "enum"
+    assert common.WHOLE_CRATE_KINDS == frozenset({"tagged_union"})
+
+
+def test_candidates_from_json_rejects_missing_or_unknown_kind() -> None:
+    # a well-formed candidate naming a registered kind parses
+    ok = common.candidates_from_json(
+        '[{"file": "a.rs", "function": "f", "kind": "vec"}]', 1
+    )
+    assert ok and ok[0].kind == "vec"
+    # NO explicit kind -> error (never silently defaulted to vec / containers)
+    with pytest.raises(common.BackendError):
+        common.candidates_from_json('[{"file": "a.rs", "function": "f"}]', 1)
+    # a kind outside every registered family -> error
+    with pytest.raises(common.BackendError):
+        common.candidates_from_json(
+            '[{"file": "a.rs", "function": "f", "kind": "treap"}]', 1
+        )
+
+
+def test_transform_prompt_dispatch_by_kind() -> None:
+    # each family owns its transform prompt; common dispatches by kind.
+    vec = Candidate(kind="vec", file="a.rs", function="f", description="")
+    tu = Candidate(kind="tagged_union", file="n.rs", function="Node", description="")
+    # agentic: container kind -> collection prompt (names the target); tagged
+    # union -> the whole-crate enum prompt.
+    assert "Vec" in common.agentic_transform_prompt(vec)
+    assert "WHOLE-CRATE" in common.agentic_transform_prompt(tu)
+    # single-shot: containers have one; the agentic-only enum family declines.
+    assert common.single_transform_prompt(vec, "// code") is not None
+    assert common.single_transform_prompt(tu, "// code") is None
+    # an unregistered kind raises rather than defaulting to a container / Vec.
+    bad = Candidate(kind="treap", file="a.rs", function="f", description="")
+    with pytest.raises(common.BackendError):
+        common.agentic_transform_prompt(bad)
+
+
+def test_identify_prompt_narrows_to_active_families() -> None:
+    allp = common.identify_prompt({}, 1)
+    assert "vec" in allp and "tagged_union" in allp
+    conly = common.identify_prompt({"abstractions": ["containers"]}, 1)
+    assert "vec" in conly and "tagged_union" not in conly
+    eonly = common.identify_prompt({"abstractions": ["enums"]}, 1)
+    assert "tagged_union" in eonly and "-> vec" not in eonly
+
+
+def _project(tmp_path):
+    src = tmp_path / "src_crate"
+    (src / "src").mkdir(parents=True)
+    (src / "proctor.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
+    (src / "Cargo.toml").write_text("[package]\nname='x'\n", encoding="utf-8")
+    (src / "src" / "lib.rs").write_text("// in\n", encoding="utf-8")
+    return src, tmp_path / "out"
+
+
+def test_containers_only_drops_tagged_union_and_skips_symbolic(
+    tmp_path, monkeypatch
+) -> None:
+    """With abstractions=["containers"], a volunteered tagged_union is dropped and
+    the tagged-union symbolic analyzer never runs (enums inactive)."""
+    src, dst = _project(tmp_path)
+    monkeypatch.setattr(
+        claude,
+        "identify_candidates",
+        lambda *a, **k: [Candidate("tagged_union", "n.rs", "Node", "tu")],
+    )
+    called = {"symbolic": False}
+
+    def fake_find(*a, **k):
+        called["symbolic"] = True
+        return [Candidate("tagged_union", "n.rs", "Node", "tu")]
+
+    monkeypatch.setattr(main, "find_tagged_unions", fake_find)
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    done: list[str] = []
+    monkeypatch.setattr(
+        claude, "transform_candidate", lambda p, c, m, cfg: done.append(c.kind)
+    )
+
+    out = main.run_stage(
+        {
+            "inputs": {"rust_project": str(src)},
+            "outputs": {"rust_project": str(dst)},
+            "config": {
+                "backend": "claude",
+                "abstractions": ["containers"],
+                "max_candidates": 1,
+            },
+        }
+    )
+    assert called["symbolic"] is False  # enums inactive -> analyzer skipped
+    assert done == []  # tagged_union dropped -> nothing transformed
+    assert out["status"] == "skipped"
