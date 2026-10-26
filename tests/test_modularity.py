@@ -29,6 +29,7 @@ def test_registry_default_is_all() -> None:
         "enums",
         "result",
         "raii",
+        "generics",
     ]
 
 
@@ -42,14 +43,17 @@ def test_select_narrows_and_fails_safe() -> None:
         "enums",
         "result",
         "raii",
+        "generics",
     ]
 
 
 def test_kind_maps_derived_from_registry() -> None:
     assert common.KIND_TARGET["vec"] == "Vec"
     assert common.KIND_TARGET["tagged_union"] == "enum"
-    # whole-crate (agentic-only) kinds: the tagged-union enum + raii ownership
-    assert common.WHOLE_CRATE_KINDS == frozenset({"tagged_union", "drop", "rc"})
+    # whole-crate (agentic-only) kinds: tagged-union enum, raii ownership, generics
+    assert common.WHOLE_CRATE_KINDS == frozenset(
+        {"tagged_union", "drop", "rc", "generic"}
+    )
 
 
 def test_candidates_from_json_rejects_missing_or_unknown_kind() -> None:
