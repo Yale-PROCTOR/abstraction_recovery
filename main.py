@@ -2,13 +2,15 @@
 """Abstraction recovery stage — entry point + shared orchestration.
 
 Identifies a minimal set of C-idiom data structures in a C2Rust+CRAT project
-and transforms them into idiomatic Rust std collections, with a bounded
-cargo-build repair loop and fail-open semantics.
+and transforms them into idiomatic Rust abstractions (std collections, and
+data-carrying `enum`s for tagged unions), with a bounded cargo-build repair
+loop and fail-open semantics.
 
 The identify / transform / repair work is done by a pluggable BACKEND, chosen
 by `config.backend`:
   - "claude" (default): the Claude Code agentic CLI — claude_abstraction_recovery.py
-  - "llm": a single-prompt LLM loop — llm_abstraction_recovery.py
+  - "opencode": an agentic OpenAI/GPT CLI (OpenCode) — opencode_abstraction_recovery.py
+  - "llm": a single-prompt OpenAI/GPT loop — llm_abstraction_recovery.py
 
 This module owns only the backend-independent orchestration: fail-open, the
 copy-input -> transform -> validate -> repair loop, and the output envelope.
