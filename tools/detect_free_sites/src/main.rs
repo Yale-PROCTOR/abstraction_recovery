@@ -2,35 +2,34 @@
 //! family (manual `*_free`/`*_destroy` → `impl Drop`).
 //!
 //! Finds functions that release a heap object — name looks like a destructor
-//! (`*_free`/`*_destroy`/`*_release`/`*_dispose`) and/or the body calls
-//! `free`/`dealloc`/`drop_in_place`/`*_destroy` on a `*mut T` parameter — records
-//! the type `T` they free (the `Drop` candidate) and how many resources each
-//! releases, and ranks them by how pervasively the free function is called. In a
-//! crate with many destructors an LLM identify scan picks one arbitrarily; this
-//! surfaces the owning types deterministically, ranked by impact.
+//! (`*_free`/`*_destroy`/`*_release`/…) — taking a `*mut T`, records the type `T`
+//! they free (the `Drop` candidate) and how many resources each releases, and ranks
+//! by how pervasively the free function is called.
 //!
-//! Pure syntactic (`syn`); it does not build the crate, and it does NOT prove the
-//! object is freed exactly once — ownership safety is left to the LLM (and the
-//! planned dynamic malloc/free trace). Emits a JSON array, highest score first:
+//! Pure syntactic (`syn`); shared CLI/IO scaffolding is in `analyzer_common`. It
+//! does NOT prove the object is freed exactly once — ownership safety is left to the
+//! LLM (and the planned dynamic malloc/free trace). Emits a JSON array, highest
+//! score first:
 //!   [{ "file", "function", "kind": "drop", "type", "extern_c": bool,
 //!      "call_sites": N, "free_sites": N, "score": N }]
 //!
 //! Usage: `detect_free_sites --crate <crate_dir> [--limit N]`
 
+use analyzer_common as ac;
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
 use syn::visit::Visit;
 
 fn main() {
-    let (crate_dir, limit) = parse_args();
+    let crate_dir = ac::crate_dir();
+    let limit = ac::int_flag("--limit", 20);
     let mut calls: HashMap<String, usize> = HashMap::new();
     let mut fns: Vec<FnRec> = Vec::new();
-    for file in rs_files(&crate_dir.join("src")) {
+    for file in ac::rs_files(&crate_dir.join("src")) {
         let Ok(text) = fs::read_to_string(&file) else { continue };
         let Ok(ast) = syn::parse_file(&text) else { continue };
         let rel = file.strip_prefix(&crate_dir).unwrap_or(&file).to_string_lossy().to_string();
-        CallVisitor(&mut calls).visit_file(&ast);
+        ac::CallCounter(&mut calls).visit_file(&ast);
         for item in &ast.items {
             match item {
                 syn::Item::Fn(f) => collect_fn(&f.sig, &f.attrs, &f.block, &rel, &mut fns),
@@ -45,19 +44,32 @@ fn main() {
             }
         }
     }
-    let mut out: Vec<Candidate> = fns
-        .into_iter()
-        .filter_map(|f| classify(f, &calls))
-        .collect();
+    let mut out: Vec<Candidate> = fns.into_iter().filter_map(|f| classify(f, &calls)).collect();
     out.sort_by(|a, b| b.score.cmp(&a.score).then(a.function.cmp(&b.function)));
     out.truncate(limit);
-    print_json(out);
+
+    let arr: Vec<serde_json::Value> = out
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "file": c.file,
+                "function": c.function,
+                "kind": "drop",
+                "type": c.freed_type,
+                "extern_c": c.extern_c,
+                "call_sites": c.call_sites,
+                "free_sites": c.free_sites,
+                "score": c.score,
+            })
+        })
+        .collect();
+    ac::print_json(&arr);
 }
 
 struct FnRec {
     name: String,
     file: String,
-    frees_type: Option<String>, // pointee type of the first `*mut T` param
+    frees_type: Option<String>, // pointee of the first `*mut T` param
     extern_c: bool,
     free_sites: usize,
     name_is_dtor: bool,
@@ -93,14 +105,11 @@ fn collect_fn(
     });
 }
 
-/// A `Drop` candidate: a destructor-shaped fn (by name or by freeing in its body)
-/// that takes a `*mut T` and releases it.
+/// A `Drop` candidate: a destructor-shaped fn (by name) that takes a `*mut T` and
+/// releases it. Functions that only free error-cleanup temporaries are NOT
+/// destructors (those error-path frees are the `result`/`?` family's concern).
 fn classify(f: FnRec, calls: &HashMap<String, usize>) -> Option<Candidate> {
-    let freed_type = f.frees_type?; // must take a `*mut T` (the thing freed)
-    // Require a destructor-shaped NAME: a true Drop candidate's purpose is to
-    // release the object it is named for. Functions that merely call `free` on
-    // error-cleanup temporaries (e.g. `*_add_track`) are NOT destructors -- those
-    // error-path frees are the `result`/`?` family's concern, not RAII.
+    let freed_type = f.frees_type?;
     if !f.name_is_dtor {
         return None;
     }
@@ -138,32 +147,13 @@ fn is_dtor_name(name: &str) -> bool {
             .any(|k| n.contains(k))
 }
 
-/// Is a callee name a heap release (`free`/`dealloc`/`drop_in_place`/`*_destroy`/
-/// `*_free`)?
 fn is_free_call(name: &str) -> bool {
     let n = name.to_lowercase();
-    n == "free"
-        || n == "dealloc"
-        || n == "drop_in_place"
-        || n == "cfree"
-        || n.ends_with("_free")
-        || n.ends_with("_destroy")
+    n == "free" || n == "dealloc" || n == "drop_in_place" || n == "cfree"
+        || n.ends_with("_free") || n.ends_with("_destroy")
 }
 
-// ---- visitors ---------------------------------------------------------------
-
-struct CallVisitor<'a>(&'a mut HashMap<String, usize>);
-impl<'ast> Visit<'ast> for CallVisitor<'_> {
-    fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
-        if let syn::Expr::Path(p) = &*c.func {
-            if let Some(seg) = p.path.segments.last() {
-                *self.0.entry(seg.ident.to_string()).or_default() += 1;
-            }
-        }
-        syn::visit::visit_expr_call(self, c);
-    }
-}
-
+/// Counts heap-release calls inside a function body (how many resources it frees).
 struct FreeCounter(usize);
 impl<'ast> Visit<'ast> for FreeCounter {
     fn visit_expr_call(&mut self, c: &'ast syn::ExprCall) {
@@ -176,61 +166,4 @@ impl<'ast> Visit<'ast> for FreeCounter {
         }
         syn::visit::visit_expr_call(self, c);
     }
-}
-
-// ---- io ---------------------------------------------------------------------
-
-fn parse_args() -> (PathBuf, usize) {
-    let args: Vec<String> = std::env::args().collect();
-    let mut crate_dir = PathBuf::from(".");
-    let mut limit = 20usize;
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--crate" => { i += 1; if i < args.len() { crate_dir = PathBuf::from(&args[i]); } }
-            "--limit" => { i += 1; if i < args.len() { limit = args[i].parse().unwrap_or(20); } }
-            _ => {}
-        }
-        i += 1;
-    }
-    (crate_dir, limit)
-}
-
-fn rs_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&d) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if p.file_name().map(|n| n != "target").unwrap_or(true) {
-                    stack.push(p);
-                }
-            } else if p.extension().map(|x| x == "rs").unwrap_or(false) {
-                out.push(p);
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
-fn print_json(cands: Vec<Candidate>) {
-    let arr: Vec<serde_json::Value> = cands
-        .iter()
-        .map(|c| {
-            serde_json::json!({
-                "file": c.file,
-                "function": c.function,
-                "kind": "drop",
-                "type": c.freed_type,
-                "extern_c": c.extern_c,
-                "call_sites": c.call_sites,
-                "free_sites": c.free_sites,
-                "score": c.score,
-            })
-        })
-        .collect();
-    println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".into()));
 }
