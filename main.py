@@ -37,12 +37,22 @@ from common import (
     SCHEMA_VERSION,
     STAGE_ID,
     STAGE_VERSION,
+    SYMBOLIC_ANALYZERS,
     BackendError,
     Candidate,
     active_modules,
-    find_tagged_unions,
     validate,
 )
+
+
+def _symbolic_enabled(name: str, config: dict[str, Any]) -> bool:
+    """Whether family ``name``'s symbolic analyzer should run: per-family
+    ``symbolic_<name>`` (default: the global ``symbolic``, default True), with the
+    legacy ``symbolic_tagged_union`` still honored for enums."""
+    if name == "enums" and not config.get("symbolic_tagged_union", True):
+        return False
+    return bool(config.get(f"symbolic_{name}", config.get("symbolic", True)))
+
 
 _BACKENDS: dict[str, Any] = {}
 
@@ -118,11 +128,10 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     applied: list[dict[str, str]] = []
     give_up = ""
     # Which abstraction families to look for (modular; config.abstractions,
-    # default all). Narrows the identify prompt (via the backend) and the kinds
-    # we keep / the symbolic analyzers we run.
+    # default all). Narrows the identify prompt (via the backend), the kinds we
+    # keep, and which families' symbolic analyzers run.
     active = active_modules(config)
     active_kinds = {k for m in active for k in m.kinds}
-    enums_active = any(m.name == "enums" for m in active)
 
     try:
         candidates = backend.identify_candidates(src, manifest, config)
@@ -130,22 +139,23 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
         # volunteer kinds we didn't ask for).
         candidates = [c for c in candidates if c.kind in active_kinds]
         max_candidates = int(config.get("max_candidates", 1))
-        # Symbolic fat-struct tagged-union detection (only when `enums` is active):
-        # the LLM scan reliably misses the large AST/IR node in a big crate, so
-        # merge in deterministic candidates it can't overlook. `tagged_union_first`
-        # prioritizes them (for an enum-focused run); off by default to preserve
-        # container runs.
-        if enums_active and config.get("symbolic_tagged_union", True):
-            symbolic = find_tagged_unions(src, limit=max_candidates)
-            if symbolic:
-                seen = {(c.file, c.function) for c in symbolic}
-                llm = [c for c in candidates if (c.file, c.function) not in seen]
-                merged = (
-                    symbolic + llm
-                    if config.get("tagged_union_first")
-                    else llm + symbolic
-                )
-                candidates = merged[:max_candidates]
+        # Symbolic DETECTION hints: deterministic candidates each active family's
+        # analyzer surfaces that the LLM scan can miss or mis-rank (the big AST
+        # node for enums, the core error-returning API for result, ...). Merge
+        # them with the LLM candidates (dedup by file+function); `symbolic_first`
+        # puts them ahead (an analyzer-focused run), off by default.
+        symbolic: list[Candidate] = []
+        for m in active:
+            analyzer = SYMBOLIC_ANALYZERS.get(m.name)
+            if analyzer and _symbolic_enabled(m.name, config):
+                symbolic += analyzer(src, limit=max_candidates)
+        if symbolic:
+            seen = {(c.file, c.function) for c in symbolic}
+            llm = [c for c in candidates if (c.file, c.function) not in seen]
+            first = config.get(
+                "symbolic_first", config.get("tagged_union_first", False)
+            )
+            candidates = (symbolic + llm if first else llm + symbolic)[:max_candidates]
         if not candidates:
             return {
                 **base,

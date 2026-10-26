@@ -1,0 +1,13 @@
+[package]
+name = "detect_result_sentinels"
+version = "0.1.0"
+edition = "2021"
+description = "Detection analyzer for the abstraction_recovery `result` family: find and rank C-style error-signalling functions (status-enum / nullable-pointer returns)."
+
+[[bin]]
+name = "detect_result_sentinels"
+path = "src/main.rs"
+
+[dependencies]
+syn = { version = "2", features = ["full", "visit", "parsing"] }
+serde_json = "1"
