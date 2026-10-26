@@ -21,7 +21,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from abstractions import base, containers, enums, result
+from abstractions import base, containers, enums, raii, result
 from abstractions.base import Abstraction, Candidate
 from abstractions.base import BackendError as BackendError  # re-export for callers
 
@@ -35,6 +35,7 @@ REGISTRY: tuple[Abstraction, ...] = (
     containers.MODULE,
     enums.MODULE,
     result.MODULE,
+    raii.MODULE,
 )
 
 
@@ -311,10 +312,39 @@ def find_result_sentinels(project: Path, limit: int = 1) -> list[Candidate]:
     return out[:limit]
 
 
+def find_free_sites(project: Path, limit: int = 1) -> list[Candidate]:
+    """Symbolic RAII candidates from ``detect_free_sites``: the destructor functions
+    (``*_free``/``*_destroy`` releasing a type they own), ranked by pervasiveness --
+    the ``drop`` (``impl Drop``) candidates. Fail-open: empty if the tool is absent
+    or errors."""
+    out: list[Candidate] = []
+    seen: set[tuple[str, str]] = set()
+    for it in _run_finder(
+        "detect_free_sites",
+        ["--crate", str(project), "--limit", str(max(limit * 4, 12))],
+    ):
+        file, func = str(it.get("file", "")), str(it.get("function", ""))
+        if file and func and (file, func) not in seen:
+            seen.add((file, func))
+            out.append(
+                Candidate(
+                    kind="drop",
+                    file=file,
+                    function=func,
+                    description=(
+                        f"drop of {it.get('type', '?')} "
+                        f"({it.get('call_sites', '?')} call-sites) -- symbolic"
+                    ),
+                )
+            )
+    return out[:limit]
+
+
 #: family name -> its symbolic DETECTION analyzer (deterministic candidate hints
 #: injected into identify). ``main`` runs the active families' analyzers and merges
 #: their hints with the LLM candidates. Add an entry when a family gets an analyzer.
 SYMBOLIC_ANALYZERS = {
     "enums": find_tagged_unions,
     "result": find_result_sentinels,
+    "raii": find_free_sites,
 }
