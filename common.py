@@ -21,7 +21,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from abstractions import base, containers, enums, raii, result
+from abstractions import base, containers, enums, generics, raii, result
 from abstractions.base import Abstraction, Candidate
 from abstractions.base import BackendError as BackendError  # re-export for callers
 
@@ -36,6 +36,7 @@ REGISTRY: tuple[Abstraction, ...] = (
     enums.MODULE,
     result.MODULE,
     raii.MODULE,
+    generics.MODULE,
 )
 
 
@@ -340,6 +341,32 @@ def find_free_sites(project: Path, limit: int = 1) -> list[Candidate]:
     return out[:limit]
 
 
+def find_clone_families(project: Path, limit: int = 1) -> list[Candidate]:
+    """Symbolic generics candidates from ``detect_clone_families``: hand-monomorphized
+    struct families to unify into one generic core, ranked by family size.
+    Fail-open: empty if the tool is absent or errors."""
+    out: list[Candidate] = []
+    seen: set[tuple[str, str]] = set()
+    for it in _run_finder(
+        "detect_clone_families",
+        ["--crate", str(project), "--limit", str(max(limit * 4, 10))],
+    ):
+        file, func = str(it.get("file", "")), str(it.get("function", ""))
+        if file and func and (file, func) not in seen:
+            seen.add((file, func))
+            members = [str(m) for m in (it.get("members") or [])]
+            shown = ", ".join(members[:4]) + ("..." if len(members) > 4 else "")
+            out.append(
+                Candidate(
+                    kind="generic",
+                    file=file,
+                    function=func,
+                    description=f"generic family of {len(members)} ({shown}) -- symbolic",
+                )
+            )
+    return out[:limit]
+
+
 #: family name -> its symbolic DETECTION analyzer (deterministic candidate hints
 #: injected into identify). ``main`` runs the active families' analyzers and merges
 #: their hints with the LLM candidates. Add an entry when a family gets an analyzer.
@@ -347,4 +374,5 @@ SYMBOLIC_ANALYZERS = {
     "enums": find_tagged_unions,
     "result": find_result_sentinels,
     "raii": find_free_sites,
+    "generics": find_clone_families,
 }
