@@ -1,0 +1,9 @@
+[package]
+name = "analyzer_common"
+version = "0.1.0"
+edition = "2021"
+description = "Shared scaffolding for abstraction_recovery detection analyzers: crate-dir args, source-file discovery, call-site counting, JSON output."
+
+[dependencies]
+syn = { version = "2", features = ["full", "visit", "parsing"] }
+serde_json = "1"

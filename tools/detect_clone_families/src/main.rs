@@ -6,25 +6,26 @@
 //! `array_double_t { data: *mut f64, ... }`, … . This pass clusters structs that
 //! share the SAME field names but differ in field types (the element type varies),
 //! and reports each cluster as one `generic` candidate: the member types, the
-//! field(s) that vary, and the distinct element types (the type parameter). An LLM
-//! identify scan may notice only one copy or miss that they form a family; this
-//! enumerates the whole family deterministically.
+//! field(s) that vary, and the distinct element types (the type parameter).
 //!
-//! Pure syntactic (`syn`); it does not build the crate. Emits a JSON array, largest
-//! family first:
+//! Pure syntactic (`syn`); shared CLI/IO scaffolding is in `analyzer_common`. Emits
+//! a JSON array, largest family first:
 //!   [{ "file", "function", "kind": "generic", "members": [...],
 //!      "varying_fields": [...], "type_params": [...], "score": N }]
 //!
 //! Usage: `detect_clone_families --crate <crate_dir> [--limit N] [--min-members M]`
 
+use analyzer_common as ac;
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
 
 fn main() {
-    let (crate_dir, limit, min_members) = parse_args();
+    let crate_dir = ac::crate_dir();
+    let limit = ac::int_flag("--limit", 20);
+    let min_members = ac::int_flag("--min-members", 2).max(2);
+
     let mut structs: Vec<StructRec> = Vec::new();
-    for file in rs_files(&crate_dir.join("src")) {
+    for file in ac::rs_files(&crate_dir.join("src")) {
         let Ok(text) = fs::read_to_string(&file) else { continue };
         let Ok(ast) = syn::parse_file(&text) else { continue };
         let rel = file.strip_prefix(&crate_dir).unwrap_or(&file).to_string_lossy().to_string();
@@ -49,8 +50,6 @@ fn main() {
         if members.len() < min_members {
             continue;
         }
-        // which field positions vary across members, and the distinct element
-        // types seen there (the candidate type parameter)
         let n = members[0].fields.len();
         let mut varying_fields = Vec::new();
         let mut type_params: Vec<String> = Vec::new();
@@ -77,7 +76,6 @@ fn main() {
             type_params,
         });
     }
-    // bigger families first, then more type parameters
     fams.sort_by(|a, b| {
         b.members
             .len()
@@ -86,7 +84,22 @@ fn main() {
             .then(a.representative.cmp(&b.representative))
     });
     fams.truncate(limit);
-    print_json(fams);
+
+    let arr: Vec<serde_json::Value> = fams
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "file": f.file,
+                "function": f.representative,
+                "kind": "generic",
+                "members": f.members,
+                "varying_fields": f.varying_fields,
+                "type_params": f.type_params,
+                "score": f.members.len(),
+            })
+        })
+        .collect();
+    ac::print_json(&arr);
 }
 
 struct StructRec {
@@ -139,62 +152,4 @@ fn type_label(ty: &syn::Type) -> String {
 /// The element type inside a (possibly pointer) label: "*item_t" -> "item_t".
 fn elem_type(label: &str) -> String {
     label.trim_start_matches('*').to_string()
-}
-
-// ---- io ---------------------------------------------------------------------
-
-fn parse_args() -> (PathBuf, usize, usize) {
-    let args: Vec<String> = std::env::args().collect();
-    let mut crate_dir = PathBuf::from(".");
-    let mut limit = 20usize;
-    let mut min_members = 2usize;
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--crate" => { i += 1; if i < args.len() { crate_dir = PathBuf::from(&args[i]); } }
-            "--limit" => { i += 1; if i < args.len() { limit = args[i].parse().unwrap_or(20); } }
-            "--min-members" => { i += 1; if i < args.len() { min_members = args[i].parse().unwrap_or(2); } }
-            _ => {}
-        }
-        i += 1;
-    }
-    (crate_dir, limit, min_members.max(2))
-}
-
-fn rs_files(dir: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(entries) = fs::read_dir(&d) else { continue };
-        for e in entries.flatten() {
-            let p = e.path();
-            if p.is_dir() {
-                if p.file_name().map(|n| n != "target").unwrap_or(true) {
-                    stack.push(p);
-                }
-            } else if p.extension().map(|x| x == "rs").unwrap_or(false) {
-                out.push(p);
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
-fn print_json(fams: Vec<Family>) {
-    let arr: Vec<serde_json::Value> = fams
-        .iter()
-        .map(|f| {
-            serde_json::json!({
-                "file": f.file,
-                "function": f.representative,
-                "kind": "generic",
-                "members": f.members,
-                "varying_fields": f.varying_fields,
-                "type_params": f.type_params,
-                "score": f.members.len(),
-            })
-        })
-        .collect();
-    println!("{}", serde_json::to_string_pretty(&arr).unwrap_or_else(|_| "[]".into()));
 }
