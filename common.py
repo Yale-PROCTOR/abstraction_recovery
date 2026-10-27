@@ -191,31 +191,40 @@ def validate(project: Path) -> tuple[bool, str]:
     return True, ""
 
 
-#: parent-repo symbolic finders, shelled by path like quality.py shells the
-#: metrics tools.
-_TOOLS_DIR = Path(__file__).resolve().parent.parent.parent / "tools"
+#: tool roots searched for a ``<name>`` analyzer binary, in order: the submodule's
+#: own tools/ (the per-family detection analyzers) first, then the shared parent
+#: tools/ (the enum finders + metric tools). Shelled by path, like quality.py.
+_TOOL_DIRS = [
+    Path(__file__).resolve().parent / "tools",
+    Path(__file__).resolve().parent.parent.parent / "tools",
+]
 
 
 def _finder_bin(name: str) -> Path | None:
-    """Path to a built ``tools/<name>`` binary, building it on demand (stable
-    rust). Fail-open: None if the source is absent or the build fails."""
-    binp = _TOOLS_DIR / name / "target" / "release" / name
-    if binp.is_file():
-        return binp
-    tool_dir = _TOOLS_DIR / name
-    if not (tool_dir / "Cargo.toml").is_file():
-        return None
-    try:
-        subprocess.run(
-            ["cargo", "build", "--release"],
-            cwd=str(tool_dir),
-            capture_output=True,
-            text=True,
-            timeout=900,
-        )
-    except (subprocess.SubprocessError, OSError):
-        return None
-    return binp if binp.is_file() else None
+    """Path to a built ``<root>/<name>/target/release/<name>`` for the first tool
+    root that has it, building it on demand (stable rust) from whichever root has
+    the source. Fail-open: None if no root has the source or the build fails."""
+    for root in _TOOL_DIRS:
+        binp = root / name / "target" / "release" / name
+        if binp.is_file():
+            return binp
+    for root in _TOOL_DIRS:
+        tool_dir = root / name
+        if not (tool_dir / "Cargo.toml").is_file():
+            continue
+        try:
+            subprocess.run(
+                ["cargo", "build", "--release"],
+                cwd=str(tool_dir),
+                capture_output=True,
+                text=True,
+                timeout=900,
+            )
+        except (subprocess.SubprocessError, OSError):
+            return None
+        binp = tool_dir / "target" / "release" / name
+        return binp if binp.is_file() else None
+    return None
 
 
 def _run_finder(

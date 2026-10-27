@@ -145,3 +145,17 @@ def test_containers_only_drops_tagged_union_and_skips_symbolic(
     assert called["symbolic"] is False  # enums inactive -> analyzer skipped
     assert done == []  # tagged_union dropped -> nothing transformed
     assert out["status"] == "skipped"
+
+
+def test_finder_searches_submodule_tools_first() -> None:
+    # The per-family detection analyzers (detect_result_sentinels, etc.) live in
+    # the submodule's own tools/, so _finder_bin MUST search it -- and first, so a
+    # submodule tool shadows a same-named parent one. A single parent-only root
+    # silently orphans every family detector (a real regression this guards).
+    roots = [str(p) for p in common._TOOL_DIRS]
+    assert len(roots) >= 2
+    assert roots[0].replace("\\", "/").endswith("abstraction-recovery/tools")
+    assert any(
+        r.replace("\\", "/").endswith("/tools") and "abstraction-recovery" not in r
+        for r in roots
+    )
