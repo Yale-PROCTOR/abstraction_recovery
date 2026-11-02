@@ -29,7 +29,7 @@ gets `tagged_union` candidates it cannot overlook.
   detectors are complementary and together cover the tagged-union space.
 
 Purely syntactic: no name resolution / type inference (same best-effort posture
-as `measure_unsafety` / `recovery_metrics`).
+as `measure_unsafety` and the other detectors).
 
 ## Build / run
 

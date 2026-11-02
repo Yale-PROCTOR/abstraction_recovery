@@ -46,16 +46,39 @@ and `llm` follow the same identify → transform → validate → repair flow):
    differently); or a structure spread across several files. Each surviving
    candidate carries the target `kind` (`vec`, `vecdeque`, `hashmap`, …).
    Returns a JSON candidate list (`[]` when nothing qualifies).
-2. **Transform** — for each candidate, runs `claude` (may edit files and
+2. **Choose candidates** — the LLM's candidates and each family's symbolic
+   detector hints are merged (a duplicate keeps the detector's version), and up
+   to `max_candidates` are picked. Families take turns: every family's best
+   candidate first, then every family's second best, and so on. Detector scores
+   are on different scales for each family, so they can't be compared directly;
+   taking turns keeps the first family in the registry from taking every slot.
+   `symbolic_first` decides whether a detector's candidate or the LLM's comes
+   first within a family and within a turn.
+3. **Transform** — for each candidate, runs `claude` (may edit files and
    run `cargo`) to back the structure with its target collection
    (`Vec`/`VecDeque`/`HashMap`/…), **preserving the exact signatures and
    `#[no_mangle]`/`extern "C"` linkage** and observable behavior. It changes
    **only** that data structure's definition and its uses — other code is
    left untouched even if unidiomatic or unsafe (those belong to other
    stages, and it keeps each stage's metric delta cleanly attributable).
-3. **Validate + repair** — `cargo build`; on failure, feed the compiler
+4. **Validate + repair** — `cargo build`; on failure, feed the compiler
    errors back to `claude` and retry, up to `max_repair_iterations`.
-4. **Fail-open** — if nothing is found, or nothing validates, the stage
+   Candidates are applied one at a time, each starting from the crate the
+   previous ones left. A candidate that still doesn't build after its repairs,
+   or that crashes the backend, is undone (the whole crate, since an agentic
+   backend may edit several files) and listed under `abstractions_rejected`.
+   The candidates already recovered are kept.
+5. **Refine (optional)** — with `quality_gate = true`, a candidate that builds
+   is checked by `quality.py`, and problems are sent back to the backend as a
+   critique, up to `max_quality_iterations` times. It looks for a broken C
+   API, edits to unrelated files, a "facade" (a std collection adopted while
+   the raw-pointer fields or `malloc`/`free` it replaces are still there), and
+   added C allocation. It uses `diff_metrics` and `measure_unsafety` from the
+   parent repo's `tools/` and `facade_signals` from this repo's `tools/`. A
+   refine that breaks the build is undone. This is feedback only: proctor
+   measures every stage's result itself, so the stage does not report a
+   quality score.
+6. **Fail-open** — if nothing is found, or nothing validates, the stage
    reports `skipped` (default) and the orchestrator forwards the input
    crate unchanged, so recovery can never sink a run. `on_give_up =
    "fail"` instead reports a failure (for measuring success rate).
@@ -74,16 +97,25 @@ Invoked as `python3 main.py --input <envelope.json> --output <out.json>`.
 | `c_project` | optional (original C, prompt reference) |
 | `test_package` | optional |
 
-Produces `rust_project`. Self-reports `models`, `usage`, and `prompts`.
+Produces `rust_project`. Self-reports `models`, `usage`, and `prompts`, the
+counts `candidates` / `applied` / `rejected`, and which candidates were
+`abstractions_applied` and `abstractions_rejected` (with the reason). With
+`quality_gate`, each applied candidate also lists its `refine_log`: the critique
+behind every refine and whether it was kept or undone.
 
 ### Config
 
 | key | default | meaning |
 |---|---|---|
 | `backend` | `"claude"` | identify/transform/repair engine: `claude` \| `opencode` \| `llm` |
-| `abstractions` | all | families to look for: subset of `containers`, `enums` |
-| `max_candidates` | `1` | max idioms to attempt (minimal) |
+| `abstractions` | all | families to look for: subset of `containers`, `enums`, `result`, `raii`, `generics` |
+| `max_candidates` | `1` | max idioms to attempt; families take turns filling the slots |
+| `symbolic` | `true` | run the families' symbolic detectors (per family: `symbolic_<family>`) |
+| `symbolic_first` | `false` | prefer a detector's candidate over the LLM's when both compete for a slot |
 | `max_repair_iterations` | `3` | repair attempts per candidate |
+| `quality_gate` | `false` | refine a candidate that builds with a critique from `quality.py` |
+| `max_quality_iterations` | `2` | refine attempts per candidate |
+| `residual_threshold` | unset | also refine while the touched files' `unsafe` score is above this |
 | `on_give_up` | `"skip"` | `skip` = fail-open (forward input) \| `fail` |
 
 ## Implementation

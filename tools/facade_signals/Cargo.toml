@@ -1,0 +1,14 @@
+[package]
+name = "facade_signals"
+version = "0.1.0"
+edition = "2021"
+description = "Feedback analyzer for abstraction_recovery: C plumbing a recovered file still carries (raw-pointer fields, malloc/free, raw derefs, unsafe), before vs after."
+
+[[bin]]
+name = "facade_signals"
+path = "src/main.rs"
+
+[dependencies]
+syn = { version = "2", features = ["full", "visit", "parsing"] }
+serde_json = "1"
+analyzer_common = { path = "../analyzer_common" }

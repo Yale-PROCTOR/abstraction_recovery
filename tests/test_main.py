@@ -5,11 +5,15 @@ Covered:
   NEVER leaves partially-edited code behind: the stage drops its output dir and
   reports `skipped` (or `failure` under `on_give_up=fail`) so the orchestrator
   forwards the input crate; the success path keeps the output dir;
-- quality descent (M3) — the gate is off by default (no refine); when on, it
+- one candidate at a time — a candidate that doesn't build after its repairs,
+  or crashes the backend, is undone and the others are kept;
+- candidate selection — families take turns, so one family can't take every
+  slot;
+- quality descent — the gate is off by default (no refine); when on, it
   refines until clean, stops at `max_quality_iterations`, and reverts a refine
   that breaks the build to the last building version;
-- quality panel (M2) — on success the symbolic panel is folded into the output
-  `metrics` / `metadata`.
+- stage output — only stage facts (counts, applied / rejected candidates); no
+  quality panel, since proctor measures every stage itself.
 
 NOT covered (by design): all boundaries are stubbed — the backend module's
 identify/transform/repair, `cargo build` (`main.validate`), and the quality
@@ -108,8 +112,11 @@ import quality  # noqa: E402
 def _dirty() -> "quality.QualityReport":
     return quality.QualityReport(
         available=True,
-        facade_signal=5,
-        per_file=[{"file": "src/lib.rs", "malloc_free": 5, "raw_ptr_fields": 0}],
+        files=[
+            quality.FileSignals(
+                file="src/lib.rs", after={"malloc_free": 5}, newly_adopted=["Vec"]
+            )
+        ],
     )
 
 
@@ -159,6 +166,10 @@ def test_quality_gate_refines_then_stops_when_clean(tmp_path, monkeypatch):
     out = main.run_stage(_envelope(src, dst, {"quality_gate": True}))
     assert out["status"] == "success"
     assert len(calls) == 1  # refined once; next assess was clean
+    applied = out["metadata"]["abstractions_applied"][0]
+    assert applied["refines"] == 1
+    [record] = applied["refine_log"]  # the critique that triggered it is kept
+    assert record["outcome"] == "kept" and "malloc/free" in record["critique"]
 
 
 def test_quality_gate_stops_at_max_iterations(tmp_path, monkeypatch):
@@ -202,19 +213,138 @@ def test_refine_build_break_reverts_to_last_building_version(tmp_path, monkeypat
     assert out["status"] == "success"
     # the build-breaking refine was reverted -> the last building version stands.
     assert (dst / "src" / "lib.rs").read_text(encoding="utf-8") == "// input\n"
+    applied = out["metadata"]["abstractions_applied"][0]
+    assert applied["refines"] == 0
+    assert [r["outcome"] for r in applied["refine_log"]] == ["build_failed"]
 
 
-def test_quality_panel_attached_on_success(tmp_path, monkeypatch):
+def test_output_has_stage_facts_not_a_quality_panel(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
     _stub_ok_transform(monkeypatch)
-    panel = quality.QualityReport(
-        available=True,
-        residual_unsafe=24,
-        net_unsafe=-42,
-        facade_signal=6,
-        touched_files=["src/binary_heap.rs"],
-    )
-    monkeypatch.setattr(quality, "assess", lambda *a, **k: panel)
     out = main.run_stage(_envelope(src, dst))
-    assert out["metrics"]["residual_unsafe"] == 24
-    assert out["metadata"]["recovery_quality"]["facade_signal"] == 6
+    assert out["metrics"] == {"candidates": 1, "applied": 1, "rejected": 0}
+    assert "recovery_quality" not in out["metadata"]
+    assert out["metadata"]["abstractions_applied"] == [{"kind": "vec", "function": "f"}]
+
+
+# --- one candidate at a time ---------------------------------------------------
+
+
+def _two_candidates(monkeypatch, second_transform):
+    """Two candidates: the first edits src/lib.rs and builds; the second is
+    ``second_transform``. ``validate`` passes unless lib.rs says BROKEN."""
+    a = main.Candidate(kind="vec", file="src/lib.rs", function="a", description="")
+    b = main.Candidate(kind="vec", file="src/lib.rs", function="b", description="")
+    monkeypatch.setattr(claude, "identify_candidates", lambda *x, **k: [a, b])
+
+    def transform(project, cand, manifest, cfg):
+        if cand.function == "a":
+            (project / "src" / "lib.rs").write_text(
+                "// a recovered\n", encoding="utf-8"
+            )
+        else:
+            second_transform(project)
+
+    monkeypatch.setattr(claude, "transform_candidate", transform)
+    monkeypatch.setattr(claude, "repair_candidate", lambda *x, **k: None)
+
+    def validate(project):
+        text = (project / "src" / "lib.rs").read_text(encoding="utf-8")
+        return ("BROKEN" not in text, "build failed")
+
+    monkeypatch.setattr(main, "validate", validate)
+
+
+def test_failing_candidate_is_undone_and_earlier_one_kept(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+
+    def breaks(project):
+        (project / "src" / "lib.rs").write_text("BROKEN\n", encoding="utf-8")
+        (project / "src" / "extra.rs").write_text("// stray\n", encoding="utf-8")
+
+    _two_candidates(monkeypatch, breaks)
+    out = main.run_stage(_envelope(src, dst, {"max_candidates": 2}))
+    assert out["status"] == "success"
+    assert (dst / "src" / "lib.rs").read_text(encoding="utf-8") == "// a recovered\n"
+    assert not (dst / "src" / "extra.rs").exists()  # the whole candidate is undone
+    assert out["metrics"] == {"candidates": 2, "applied": 1, "rejected": 1}
+    assert out["metadata"]["abstractions_rejected"][0]["function"] == "b"
+
+
+def test_backend_crash_in_one_candidate_keeps_the_others(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+
+    def crashes(project):
+        (project / "src" / "lib.rs").write_text("half-edited\n", encoding="utf-8")
+        raise main.BackendError("max_turns")
+
+    _two_candidates(monkeypatch, crashes)
+    out = main.run_stage(_envelope(src, dst, {"max_candidates": 2}))
+    assert out["status"] == "success"
+    assert (dst / "src" / "lib.rs").read_text(encoding="utf-8") == "// a recovered\n"
+    assert "max_turns" in out["metadata"]["abstractions_rejected"][0]["reason"]
+
+
+def test_all_candidates_rejected_falls_back_to_input(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
+    monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(claude, "repair_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(main, "validate", lambda p: (False, "build failed: E0308"))
+    out = main.run_stage(_envelope(src, dst))
+    assert out["status"] == "skipped" and not dst.exists()
+    assert "E0308" in out["metadata"]["reason"]
+    assert out["metrics"]["rejected"] == 1
+
+
+def test_snapshot_restore_keeps_target_dir(tmp_path):
+    crate = _src(tmp_path)
+    (crate / "target").mkdir()
+    (crate / "target" / "cache").write_text("built", encoding="utf-8")
+    with main._Snapshot(crate) as snap:
+        (crate / "src" / "lib.rs").write_text("changed", encoding="utf-8")
+        (crate / "new.rs").write_text("new", encoding="utf-8")
+        snap.restore()
+    assert (crate / "src" / "lib.rs").read_text(encoding="utf-8") == "// input\n"
+    assert not (crate / "new.rs").exists()
+    assert (crate / "target" / "cache").read_text(encoding="utf-8") == "built"
+
+
+# --- candidate selection -------------------------------------------------------
+
+
+def test_families_take_turns(tmp_path):
+    from common import REGISTRY
+
+    def c(kind, fn):
+        return main.Candidate(kind=kind, file=f"{fn}.rs", function=fn, description="")
+
+    symbolic = [
+        c("result", "r1"),
+        c("result", "r2"),
+        c("result", "r3"),
+        c("drop", "d1"),
+        c("drop", "d2"),
+        c("generic", "g1"),
+    ]
+    picked = main._select_candidates([], symbolic, list(REGISTRY), 3, False)
+    assert [x.function for x in picked] == ["r1", "d1", "g1"]
+    picked = main._select_candidates([], symbolic, list(REGISTRY), 5, False)
+    assert [x.function for x in picked] == ["r1", "d1", "g1", "r2", "d2"]
+
+
+def test_selection_dedups_and_orders_sources_within_a_turn(tmp_path):
+    from common import REGISTRY
+
+    vec = main.Candidate(kind="vec", file="a.rs", function="f", description="llm")
+    tu = main.Candidate(
+        kind="tagged_union", file="n.rs", function="Node", description=""
+    )
+    dup = main.Candidate(
+        kind="tagged_union", file="n.rs", function="Node", description="llm"
+    )
+    llm, sym = [vec, dup], [tu]
+    assert main._select_candidates(llm, sym, list(REGISTRY), 1, False) == [vec]
+    assert main._select_candidates(llm, sym, list(REGISTRY), 1, True) == [tu]
+    both = main._select_candidates(llm, sym, list(REGISTRY), 5, False)
+    assert both == [vec, tu]  # the duplicate keeps the analyzer's version
