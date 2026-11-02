@@ -17,6 +17,5 @@ object is freed exactly once — that ownership-safety judgment is left to the L
 the planned dynamic malloc/free trace. Reference counting (`rc`) is not detected yet.
 
 ## Usage
-`detect_free_sites --crate <crate_dir> [--limit N]`. Lives in the submodule
-`tools/` for now (movable to the shared parent `tools/` later); not yet wired into
-identify on this branch (the registry wiring lives on the result branch).
+`detect_free_sites --crate <crate_dir> [--limit N]`. Used by the `raii` family
+through `common.find_free_sites`.

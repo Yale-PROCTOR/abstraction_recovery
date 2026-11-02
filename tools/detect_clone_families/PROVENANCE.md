@@ -21,5 +21,5 @@ this enumerates the whole family (all members + the type parameter) deterministi
 so the `generics` transform can unify them into one generic core.
 
 ## Usage
-`detect_clone_families --crate <crate_dir> [--limit N] [--min-members M]`. Submodule
-`tools/` for now (movable later); not yet wired into identify on this branch.
+`detect_clone_families --crate <crate_dir> [--limit N] [--min-members M]`. Used by
+the `generics` family through `common.find_clone_families`.

@@ -193,7 +193,7 @@ def validate(project: Path) -> tuple[bool, str]:
 
 #: tool roots searched for a ``<name>`` analyzer binary, in order: the submodule's
 #: own tools/ (the per-family detection analyzers) first, then the shared parent
-#: tools/ (the enum finders + metric tools). Shelled by path, like quality.py.
+#: tools/ (stage-neutral metric tools). Shelled by path, like quality.py.
 _TOOL_DIRS = [
     Path(__file__).resolve().parent / "tools",
     Path(__file__).resolve().parent.parent.parent / "tools",
