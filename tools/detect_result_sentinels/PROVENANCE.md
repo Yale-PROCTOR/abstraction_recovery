@@ -32,6 +32,4 @@ extern_c, call_sites, error_sites, score}`. Fail-open by construction: unparsabl
 files are skipped.
 
 ## Status
-Lives under the submodule (`stages/abstraction-recovery/tools/`) while the `result`
-family is developed; may move to the shared parent `tools/` later. Not yet wired
-into the stage's identify (standalone detection for now).
+Used by the `result` family through `common.find_result_sentinels`.
