@@ -589,3 +589,44 @@ def test_budget_config_overrides_the_framework_budget():
     budget = main._Budget.from_envelope(env, claude)
     assert budget.max_usd == 9.0 and budget.max_s == 3600 - main._TIME_MARGIN_S
     assert main._Budget.from_envelope({"config": {}}, claude).stop_reason() is None
+
+
+# --- checkpoints ----------------------------------------------------------------
+
+
+def test_each_applied_candidate_leaves_a_checkpoint(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    art = tmp_path / "artifacts"
+    a = main.Candidate("vec", "src/lib.rs", "s_new", "")
+    b = main.Candidate("result", "src/lib.rs", "f::err", "")
+    c = main.Candidate("drop", "src/lib.rs", "s_free", "")
+    monkeypatch.setattr(claude, "identify_candidates", _plan(a, b, c))
+
+    def transform(project, cand, manifest, cfg):
+        if cand.function == "f::err":
+            return "DECLINED: moot"  # no checkpoint for a decline
+        (project / "target").mkdir(exist_ok=True)
+        return _touch(project)
+
+    monkeypatch.setattr(claude, "transform_candidate", transform)
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    env = _envelope(src, dst)
+    env["outputs"]["artifacts_dir"] = str(art)
+    out = main.run_stage(env)
+    cps = out["metadata"]["checkpoints"]
+    assert [(c["index"], c["path"]) for c in cps] == [
+        (1, "checkpoints/01-vec-s_new"),
+        (2, "checkpoints/02-drop-s_free"),
+    ]
+    first = (art / cps[0]["path"] / "src" / "lib.rs").read_text(encoding="utf-8")
+    assert first == "// input\n// recovered\n"
+    last = (art / cps[1]["path"] / "src" / "lib.rs").read_text(encoding="utf-8")
+    assert last == (dst / "src" / "lib.rs").read_text(encoding="utf-8")
+    assert not (art / cps[0]["path"] / "target").exists()
+
+
+def test_no_artifacts_dir_means_no_checkpoints(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    _stub_ok_transform(monkeypatch)
+    out = main.run_stage(_envelope(src, dst))
+    assert out["metadata"]["checkpoints"] == []

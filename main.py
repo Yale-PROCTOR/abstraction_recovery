@@ -213,6 +213,28 @@ class _Budget:
         self._worst_s = max(self._worst_s, time.monotonic() - t)
 
 
+def _checkpoint(
+    crate: Path, root: Path, n: int, candidate: Candidate
+) -> dict[str, Any]:
+    """Save the crate after the ``n``-th applied candidate (without ``target/``)
+    under ``root``, so the gate can verify each step: candidates build on each
+    other, so a regression is pinned to the first checkpoint that has it.
+    Returns the metadata entry; ``path`` is relative to the artifacts dir."""
+    name = f"{n:02d}-{candidate.kind}-{re.sub(r'[^A-Za-z0-9_]+', '_', candidate.function)[:60]}"
+    shutil.copytree(
+        crate,
+        root / name,
+        symlinks=True,
+        ignore=lambda d, names: ["target"] if Path(d) == crate else [],
+    )
+    return {
+        "index": n,
+        "kind": candidate.kind,
+        "function": candidate.function,
+        "path": f"checkpoints/{name}",
+    }
+
+
 def _tree(root: Path) -> dict[str, bytes]:
     """Every file under ``root`` except ``target/`` and ``Cargo.lock``, by path."""
     return {
@@ -273,6 +295,8 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     backend = _backend(str(config.get("backend", "claude")))
     src = Path(envelope["inputs"]["rust_project"])
     dst = Path(envelope["outputs"]["rust_project"])
+    artifacts = envelope["outputs"].get("artifacts_dir")
+    checkpoints_dir = Path(artifacts) / "checkpoints" if artifacts else None
     manifest = tomllib.loads((src / "proctor.toml").read_text(encoding="utf-8"))
     max_repair = int(config.get("max_repair_iterations", 3))
     budget = _Budget.from_envelope(envelope, backend)
@@ -290,6 +314,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     rejected: list[dict[str, str]] = []
     declined: list[dict[str, str]] = []
     not_attempted: list[dict[str, str]] = []
+    checkpoints: list[dict[str, Any]] = []
     budget_stop: str | None = None
     give_up = ""
     # Which abstraction families to look for (modular; config.abstractions,
@@ -393,6 +418,10 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                         entry["refines"] = sum(r["outcome"] == "kept" for r in log)
                         entry["refine_log"] = log
                     applied.append(entry)
+                    if checkpoints_dir is not None:
+                        checkpoints.append(
+                            _checkpoint(dst, checkpoints_dir, len(applied), candidate)
+                        )
             finally:
                 budget.end()
     except BackendError as exc:
@@ -469,6 +498,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
             "abstractions_rejected": rejected,
             "abstractions_declined": declined,
             **_budget_meta(not_attempted, budget_stop),
+            "checkpoints": checkpoints,
             "plan": plan_rows,
             **backend.extra_metadata(),
         },
