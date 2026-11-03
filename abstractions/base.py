@@ -14,8 +14,8 @@ contributes:
   - ``kind_rows`` / ``detail`` / ``impact_note`` — its slice of the identify prompt.
 
 The identify prompt is assembled by ``@@MARKER@@`` string substitution (NOT
-``str.format``) so the skeleton's own ``{max}`` slot and ``{{ }}`` escapes survive
-untouched until a backend finally calls ``.format(max=...)``.
+``str.format``) so the skeleton's ``{{ }}`` escapes survive untouched until
+``common.identify_prompt`` formats it and fills in the run's analyzer hints.
 """
 
 from __future__ import annotations
@@ -32,12 +32,30 @@ class BackendError(RuntimeError):
 
 @dataclass(frozen=True)
 class Candidate:
-    """A C-idiom implementation worth replacing with a Rust abstraction."""
+    """A C-idiom implementation worth replacing with a Rust abstraction.
+
+    ``source`` is who found it: ``analyzer`` (a symbolic checker) or ``llm``.
+    ``reason`` is the identify reply's one-line reason for accepting or
+    declining it."""
 
     kind: str
     file: str
     function: str
     description: str
+    source: str = "llm"
+    reason: str = ""
+
+
+@dataclass
+class Plan:
+    """The identify reply: what to recover and in which order.
+
+    ``accepted`` is in the order to apply. ``unaddressed`` holds the analyzer
+    hints the reply left out; they are not transformed."""
+
+    accepted: list[Candidate] = field(default_factory=list)
+    declined: list[Candidate] = field(default_factory=list)
+    unaddressed: list[Candidate] = field(default_factory=list)
 
 
 @dataclass
@@ -71,8 +89,8 @@ def module_for_kind(modules: list["Abstraction"], kind: str) -> "Abstraction | N
 
 
 # Shared skeleton. @@KIND_ROWS@@ / @@DETAILS@@ / @@IMPACT@@ / @@KINDS@@ are filled
-# by substitution from the active modules; `{max}` and `{{ }}` are left intact for
-# the backend's final `.format(max=...)`.
+# by substitution from the active modules; `{{ }}` is left intact for the final
+# `.format()`, and @@HINTS@@ is filled after it with the run's analyzer hints.
 SKELETON = """\
 This Rust crate was produced by C2Rust + CRAT (automatic C->Rust
 translation), so it is raw, unsafe, C-idiom code -- and it often
@@ -84,8 +102,8 @@ these patterns and the `kind` to report:
 
 @@KIND_ROWS@@
 @@DETAILS@@
-Before reporting, apply three tests -- DECLINE (report nothing for that
-candidate) if any clearly fails:
+Judge every candidate, your own and the analyzer's, with three tests --
+DECLINE it if any clearly fails:
 
   1. OWNERSHIP -- does the structure ALLOCATE and OWN its nodes/elements? A
      normal tree, heap, list, or map that allocates its own nodes internally is
@@ -118,20 +136,36 @@ candidate) if any clearly fails:
 
 Do NOT decline merely because a field exposes a pointer/capacity you can sync,
 because you are unsure whether the layout is tested, or because the code is
-unsafe C-idiom. If no disqualifier clearly applies, REPORT it. List EACH distinct
+unsafe C-idiom. If no disqualifier clearly applies, ACCEPT it. List EACH distinct
 recoverable structure you find (by kind / by type); do NOT collapse to a single
-pick when several qualify; verification decides each independently.
+pick when several qualify. Every accepted candidate is transformed, and test
+vectors check each one.
 
-Order them by IMPACT, highest first -- and "impact" is NOT "easiest". A structure
-is higher-impact when it PERVADES the crate (its type is threaded through many
-functions / files) or when recovering it removes the most unsafe pointer code.@@IMPACT@@
+Put the accepted candidates in the ORDER TO APPLY them. Each is applied to the
+crate as the earlier ones left it, so:
 
-Output ONLY a JSON array (no prose). Each item:
+  - STRUCTURE FIRST. A recovery that replaces a type -- with a std collection, a
+    data-carrying enum or a generic -- changes the type and the code that touches
+    it; apply these before recoveries that change one function's error handling
+    or one type's cleanup.
+  - DECLINE WHAT IS SUBSUMED. If an accepted candidate makes another one moot --
+    error handling on a function of a structure you are replacing with a std
+    collection, or cleanup of memory that collection will own -- decline the
+    moot one and name the candidate that subsumes it.
+  - Within the same level, higher IMPACT first -- and "impact" is NOT "easiest".
+    A structure is higher-impact when it PERVADES the crate (its type is threaded
+    through many functions / files) or when recovering it removes the most unsafe
+    pointer code.@@IMPACT@@
+@@HINTS@@
+Output ONLY a JSON array (no prose): the accepted candidates first, in the order
+to apply them, then the declined ones. Each item:
 {{"file": "<path relative to crate root>",
   "function": "<a representative fn of the structure, or its core type's ctor; for a tagged union, a constructor that sets the tag or the core type name>",
   "kind": "<@@KINDS@@>",
-  "description": "<one line: what it is and where>"}}
-No suitable candidate -> []. At most {max} items.
+  "description": "<one line: what it is and where>",
+  "decision": "accept" or "decline",
+  "reason": "<one line: why; for a subsumed candidate, which one subsumes it>"}}
+Nothing to recover and no analyzer candidates -> [].
 """
 
 
@@ -151,10 +185,11 @@ def active_kinds(modules: list[Abstraction]) -> frozenset[str]:
 
 
 def build_identify_template(modules: list[Abstraction]) -> str:
-    """Assemble a ``.format(max=...)``-ready identify template from ``modules``.
+    """Assemble the identify template from ``modules``: ready for ``.format()``,
+    with the ``@@HINTS@@`` slot still open.
 
-    Uses ``@@MARKER@@`` substitution so the skeleton's ``{max}`` / ``{{ }}`` are
-    preserved for the backend's final format call."""
+    Uses ``@@MARKER@@`` substitution so the skeleton's ``{{ }}`` escapes are
+    preserved for the final format call."""
     kind_rows = "".join(m.kind_rows for m in modules).rstrip("\n")
     details = "\n\n".join(m.detail.strip("\n") for m in modules if m.detail.strip())
     impacts = " ".join(m.impact_note.strip() for m in modules if m.impact_note.strip())

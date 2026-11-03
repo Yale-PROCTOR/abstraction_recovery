@@ -35,9 +35,9 @@ def test_raii_family_registered() -> None:
 
 
 def test_identify_advertises_raii_when_active() -> None:
-    p = common.identify_prompt({"abstractions": ["raii"]}, 1)
+    p = common.identify_prompt({"abstractions": ["raii"]}, [])
     assert "drop" in p and "Drop" in p and "Rc" in p
-    c = common.identify_prompt({"abstractions": ["containers"]}, 1)
+    c = common.identify_prompt({"abstractions": ["containers"]}, [])
     assert "-> drop" not in c
 
 

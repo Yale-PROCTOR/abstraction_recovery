@@ -18,11 +18,12 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from abstractions import base, containers, enums, generics, raii, result
-from abstractions.base import Abstraction, Candidate
+from abstractions.base import Abstraction, Candidate, Plan
 from abstractions.base import BackendError as BackendError  # re-export for callers
 
 STAGE_ID = "abstraction_recovery"
@@ -60,21 +61,37 @@ WHOLE_CRATE_KINDS: frozenset[str] = base.whole_crate_kinds(list(REGISTRY))
 ALL_KINDS: frozenset[str] = base.active_kinds(list(REGISTRY))
 
 #: bump when any family's prompt wording changes. v10 and earlier were a single
-#: monolithic prompt; v11 is the same content assembled from the modular registry.
-IDENTIFY_VERSION = 11
+#: monolithic prompt; v11 is the same content assembled from the modular registry;
+#: v12 takes the analyzer candidates as hints and returns an ordered plan.
+IDENTIFY_VERSION = 12
 
-#: default (all-families) identify template, kept as a ``.format(max=...)``-ready
-#: string for compatibility. Config-scoped assembly is ``identify_prompt()``.
-IDENTIFY_PROMPT: str = base.build_identify_template(list(REGISTRY))
+#: default (all-families) identify prompt with no analyzer hints. Config-scoped
+#: assembly is ``identify_prompt()``.
+IDENTIFY_PROMPT: str = (
+    base.build_identify_template(list(REGISTRY)).format().replace("@@HINTS@@", "")
+)
+
+_HINTS_INTRO = """
+A static analyzer found the candidates below. They are hints, not instructions:
+judge each one with the same tests as your own finds. Include EVERY one in your
+array, accepted or declined, with its file, function and kind exactly as given.
+
+"""
 
 
-def identify_prompt(config: dict[str, Any], limit: int) -> str:
-    """The identify prompt for this run: assembled from the active families and
-    formatted with the candidate ``limit``. Backends call this instead of
-    formatting ``IDENTIFY_PROMPT`` directly, so ``config.abstractions`` narrows what
-    the model is asked to look for."""
-    template = base.build_identify_template(active_modules(config))
-    return template.format(max=limit)
+def identify_prompt(config: dict[str, Any], hints: list[Candidate]) -> str:
+    """The identify prompt for this run: assembled from the active families, with
+    the analyzer candidates listed as ``hints``. Backends call this instead of
+    using ``IDENTIFY_PROMPT`` directly, so ``config.abstractions`` narrows what the
+    model is asked to look for."""
+    template = base.build_identify_template(active_modules(config)).format()
+    block = ""
+    if hints:
+        rows = "".join(
+            f"  - {h.kind} | {h.file} | {h.function} | {h.description}\n" for h in hints
+        )
+        block = _HINTS_INTRO + rows
+    return template.replace("@@HINTS@@", block)
 
 
 def _module_for(candidate: Candidate) -> Abstraction:
@@ -138,8 +155,8 @@ def extract_json_array(text: str) -> list[dict[str, Any]]:
     return data if isinstance(data, list) else []
 
 
-def candidates_from_json(text: str, limit: int) -> list[Candidate]:
-    """Parse a model reply into at most ``limit`` well-formed Candidates.
+def _candidate(item: dict[str, Any]) -> Candidate | None:
+    """One reply item as a Candidate, or None if it names no file / function.
 
     A candidate MUST name a ``kind`` from a registered family. The identify
     prompt lists the exact kinds to use, so a MISSING or UNRECOGNIZED ``kind`` is
@@ -148,31 +165,62 @@ def candidates_from_json(text: str, limit: int) -> list[Candidate]:
     wrong Rust type and still compile. (A kind that is a real family but inactive
     this run is kept here and dropped later by ``run_stage``'s active-kind
     filter.)"""
-    out: list[Candidate] = []
-    for item in extract_json_array(text)[:limit]:
-        if not (isinstance(item, dict) and item.get("file") and item.get("function")):
-            continue
-        where = f"{item.get('file')}:{item.get('function')}"
-        kind = str(item.get("kind") or "").strip()
-        if not kind:
-            raise BackendError(
-                f"identify candidate {where} has no 'kind'; a kind is required "
-                f"(one of {sorted(ALL_KINDS)})"
-            )
-        if kind not in ALL_KINDS:
-            raise BackendError(
-                f"identify candidate {where} has unrecognized kind {kind!r}; "
-                f"expected one of {sorted(ALL_KINDS)}"
-            )
-        out.append(
-            Candidate(
-                kind=kind,
-                file=str(item["file"]),
-                function=str(item["function"]),
-                description=str(item.get("description", "")),
-            )
+    if not (isinstance(item, dict) and item.get("file") and item.get("function")):
+        return None
+    where = f"{item.get('file')}:{item.get('function')}"
+    kind = str(item.get("kind") or "").strip()
+    if not kind:
+        raise BackendError(
+            f"identify candidate {where} has no 'kind'; a kind is required "
+            f"(one of {sorted(ALL_KINDS)})"
         )
-    return out
+    if kind not in ALL_KINDS:
+        raise BackendError(
+            f"identify candidate {where} has unrecognized kind {kind!r}; "
+            f"expected one of {sorted(ALL_KINDS)}"
+        )
+    return Candidate(
+        kind=kind,
+        file=str(item["file"]),
+        function=str(item["function"]),
+        description=str(item.get("description", "")),
+        reason=str(item.get("reason", "")),
+    )
+
+
+def plan_from_json(text: str, hints: list[Candidate]) -> Plan:
+    """Parse an identify reply into a Plan.
+
+    Accepted items keep the reply's order, which is the order to apply them. An
+    item without a ``decision`` counts as accepted; any value other than
+    ``accept`` / ``decline`` is a malformed reply. An item naming a hint's file
+    and function is that hint (``source="analyzer"``); a hint no item names is
+    ``unaddressed``. A repeated (file, function, kind) keeps the first."""
+    hinted = {(h.file, h.function) for h in hints}
+    plan, seen, named = Plan(), set(), set()
+    for item in extract_json_array(text):
+        cand = _candidate(item)
+        if cand is None:
+            continue
+        key = (cand.file, cand.function)
+        if (*key, cand.kind) in seen:
+            continue
+        seen.add((*key, cand.kind))
+        named.add(key)
+        if key in hinted:
+            cand = replace(cand, source="analyzer")
+        decision = str(item.get("decision") or "accept").strip().lower()
+        if decision == "accept":
+            plan.accepted.append(cand)
+        elif decision == "decline":
+            plan.declined.append(cand)
+        else:
+            raise BackendError(
+                f"identify candidate {cand.file}:{cand.function} has decision "
+                f"{decision!r}; expected 'accept' or 'decline'"
+            )
+    plan.unaddressed = [h for h in hints if (h.file, h.function) not in named]
+    return plan
 
 
 def validate(project: Path) -> tuple[bool, str]:
@@ -245,8 +293,17 @@ def _run_finder(
     return data if isinstance(data, list) else []
 
 
+#: ``--limit`` the analyzers get when the caller wants everything: their own
+#: default (20) would silently cut a crate's candidate list.
+_ALL = 100_000
+
+
+def _limit_args(limit: int | None) -> list[str]:
+    return ["--limit", str(_ALL if limit is None else limit)]
+
+
 def find_tagged_unions(
-    project: Path, limit: int = 1, min_variants: int = 3
+    project: Path, limit: int | None = None, min_variants: int = 3
 ) -> list[Candidate]:
     """Symbolic tagged-union candidates an LLM identify scan reliably misses in a
     big crate, from two deterministic finders:
@@ -256,8 +313,8 @@ def find_tagged_unions(
       - ``void_ptr_finder`` -- void*-based unions (``void*``+tag dispatch fns and
         void* payload structs).
 
-    Returns up to ``limit`` ``tagged_union`` Candidates (fat-struct first, since
-    those are impact-ranked), deduped. Fail-open: empty if the tools are absent or
+    Returns the ``tagged_union`` Candidates (all of them, or the first ``limit``;
+    fat-struct first, since those are impact-ranked), deduped. Fail-open: empty if the tools are absent or
     error -- the backend's own candidates still stand."""
     out: list[Candidate] = []
     seen: set[tuple[str, str]] = set()
@@ -267,7 +324,11 @@ def find_tagged_unions(
             seen.add((file, func))
             out.append(
                 Candidate(
-                    kind="tagged_union", file=file, function=func, description=desc
+                    kind="tagged_union",
+                    file=file,
+                    function=func,
+                    description=desc,
+                    source="analyzer",
                 )
             )
 
@@ -279,19 +340,19 @@ def find_tagged_unions(
             str(it.get("file", "")),
             str(it.get("type", "")),
             f"tagged union {it.get('type')} ({it.get('discriminant_enum', '?')}, "
-            f"{it.get('variants', '?')} variants) -- symbolic",
+            f"{it.get('variants', '?')} variants)",
         )
     for it in _run_finder("void_ptr_finder", ["--crate", str(project)]):
         if it.get("kind") == "tagged_union":
             add(
                 str(it.get("file", "")),
                 str(it.get("target", "")),
-                f"void* {it.get('shape', 'union')} -> enum -- symbolic",
+                f"void* {it.get('shape', 'union')} -> enum",
             )
     return out[:limit]
 
 
-def find_result_sentinels(project: Path, limit: int = 1) -> list[Candidate]:
+def find_result_sentinels(project: Path, limit: int | None = None) -> list[Candidate]:
     """Symbolic error-handling candidates from ``detect_result_sentinels``: the
     error-returning functions (status-enum -> ``result``, nullable extern "C"
     constructor -> ``option``), ranked by pervasiveness. Surfaces the high-impact
@@ -299,10 +360,8 @@ def find_result_sentinels(project: Path, limit: int = 1) -> list[Candidate]:
     is absent or errors."""
     out: list[Candidate] = []
     seen: set[tuple[str, str]] = set()
-    # over-fetch so the ranked top-`limit` is meaningful, then cap
     for it in _run_finder(
-        "detect_result_sentinels",
-        ["--crate", str(project), "--limit", str(max(limit * 4, 12))],
+        "detect_result_sentinels", ["--crate", str(project), *_limit_args(limit)]
     ):
         kind = "option" if it.get("kind") == "option" else "result"
         file, func = str(it.get("file", "")), str(it.get("function", ""))
@@ -315,14 +374,15 @@ def find_result_sentinels(project: Path, limit: int = 1) -> list[Candidate]:
                     function=func,
                     description=(
                         f"{kind} via {it.get('error_type', '?')} "
-                        f"({it.get('call_sites', '?')} call-sites) -- symbolic"
+                        f"({it.get('call_sites', '?')} call-sites)"
                     ),
+                    source="analyzer",
                 )
             )
     return out[:limit]
 
 
-def find_free_sites(project: Path, limit: int = 1) -> list[Candidate]:
+def find_free_sites(project: Path, limit: int | None = None) -> list[Candidate]:
     """Symbolic RAII candidates from ``detect_free_sites``: the destructor functions
     (``*_free``/``*_destroy`` releasing a type they own), ranked by pervasiveness --
     the ``drop`` (``impl Drop``) candidates. Fail-open: empty if the tool is absent
@@ -330,8 +390,7 @@ def find_free_sites(project: Path, limit: int = 1) -> list[Candidate]:
     out: list[Candidate] = []
     seen: set[tuple[str, str]] = set()
     for it in _run_finder(
-        "detect_free_sites",
-        ["--crate", str(project), "--limit", str(max(limit * 4, 12))],
+        "detect_free_sites", ["--crate", str(project), *_limit_args(limit)]
     ):
         file, func = str(it.get("file", "")), str(it.get("function", ""))
         if file and func and (file, func) not in seen:
@@ -343,22 +402,22 @@ def find_free_sites(project: Path, limit: int = 1) -> list[Candidate]:
                     function=func,
                     description=(
                         f"drop of {it.get('type', '?')} "
-                        f"({it.get('call_sites', '?')} call-sites) -- symbolic"
+                        f"({it.get('call_sites', '?')} call-sites)"
                     ),
+                    source="analyzer",
                 )
             )
     return out[:limit]
 
 
-def find_clone_families(project: Path, limit: int = 1) -> list[Candidate]:
+def find_clone_families(project: Path, limit: int | None = None) -> list[Candidate]:
     """Symbolic generics candidates from ``detect_clone_families``: hand-monomorphized
     struct families to unify into one generic core, ranked by family size.
     Fail-open: empty if the tool is absent or errors."""
     out: list[Candidate] = []
     seen: set[tuple[str, str]] = set()
     for it in _run_finder(
-        "detect_clone_families",
-        ["--crate", str(project), "--limit", str(max(limit * 4, 10))],
+        "detect_clone_families", ["--crate", str(project), *_limit_args(limit)]
     ):
         file, func = str(it.get("file", "")), str(it.get("function", ""))
         if file and func and (file, func) not in seen:
@@ -370,16 +429,17 @@ def find_clone_families(project: Path, limit: int = 1) -> list[Candidate]:
                     kind="generic",
                     file=file,
                     function=func,
-                    description=f"generic family of {len(members)} ({shown}) -- symbolic",
+                    description=f"generic family of {len(members)} ({shown})",
+                    source="analyzer",
                 )
             )
     return out[:limit]
 
 
-#: family name -> its symbolic DETECTION analyzer (deterministic candidates). The
-#: identify prompt doesn't see them: ``main`` runs the active families' analyzers
-#: after identify and merges their candidates with the LLM's. Add an entry when a
-#: family gets an analyzer.
+#: family name -> its symbolic DETECTION analyzer (deterministic candidates).
+#: ``main`` runs the active families' analyzers before identify and passes their
+#: candidates to the identify prompt as hints. Add an entry when a family gets an
+#: analyzer.
 SYMBOLIC_ANALYZERS = {
     "enums": find_tagged_unions,
     "result": find_result_sentinels,

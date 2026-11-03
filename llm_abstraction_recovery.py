@@ -3,7 +3,7 @@
 The counterpart to the agentic ``claude`` backend. Instead of letting an agent
 roam the crate, this drives GPT with tightly-scoped **single-shot** calls:
 
-    identify  -> one call: the (grep-preselected) source files -> JSON candidates
+    identify  -> one call: the (grep-preselected) source files + analyzer hints -> a plan
     transform -> one call: the ONE target file -> its rewritten contents
     repair    -> one call: the broken file + cargo errors -> fixed contents
 
@@ -33,8 +33,9 @@ from common import (
     WHOLE_CRATE_KINDS,
     BackendError,
     Candidate,
-    candidates_from_json,
+    Plan,
     identify_prompt,
+    plan_from_json,
     single_transform_prompt,
 )
 from telemetry import Telemetry
@@ -230,12 +231,14 @@ def _score(text: str) -> int:
 
 
 def identify_candidates(
-    project: Path, manifest: dict[str, Any], config: dict[str, Any]
-) -> list[Candidate]:
-    limit = int(config.get("max_candidates", 1))
+    project: Path,
+    manifest: dict[str, Any],
+    config: dict[str, Any],
+    hints: list[Candidate],
+) -> Plan:
     files = _rs_files(project)
     if not files:
-        return []
+        return Plan(unaddressed=list(hints))
     budget = int(config.get("identify_char_budget", _IDENTIFY_CHAR_BUDGET))
     read = [(p, p.read_text(encoding="utf-8", errors="replace")) for p in files]
     read.sort(key=lambda pc: _score(pc[1]), reverse=True)  # most likely first
@@ -249,14 +252,14 @@ def identify_candidates(
         parts.append(chunk)
         used += len(chunk)
 
-    user = identify_prompt(config, limit) + "\n\nThe crate's source:\n" + "".join(parts)
+    user = identify_prompt(config, hints) + "\n\nThe crate's source:\n" + "".join(parts)
     reply = _chat(
         "You are a careful Rust code reviewer. Reply with ONLY the requested JSON.",
         user,
         kind="identify",
         config=config,
     )
-    return candidates_from_json(reply, limit)
+    return plan_from_json(reply, hints)
 
 
 def transform_candidate(

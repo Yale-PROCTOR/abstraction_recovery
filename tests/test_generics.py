@@ -34,9 +34,9 @@ def test_generics_family_registered() -> None:
 
 
 def test_identify_advertises_generics_when_active() -> None:
-    p = common.identify_prompt({"abstractions": ["generics"]}, 1)
+    p = common.identify_prompt({"abstractions": ["generics"]}, [])
     assert "generic" in p and "Generic<T>" in p
-    c = common.identify_prompt({"abstractions": ["containers"]}, 1)
+    c = common.identify_prompt({"abstractions": ["containers"]}, [])
     assert "-> generic" not in c
 
 

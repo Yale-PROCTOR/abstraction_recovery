@@ -4,7 +4,7 @@ Drives the **Claude Code** CLI (`claude`) to identify / transform / repair a
 C-idiom data structure in a C2Rust+CRAT crate. This is the default backend;
 ``main.run_stage`` dispatches to the interface it exposes:
 
-    identify_candidates(project, manifest, config) -> list[Candidate]
+    identify_candidates(project, manifest, config, hints) -> Plan
     transform_candidate(project, candidate, manifest, config) -> None   # edits in place
     repair_candidate(project, candidate, errors, config) -> None        # edits in place
     tail() -> dict            # {models, usage, prompts} for the output envelope
@@ -26,9 +26,10 @@ from common import (
     IDENTIFY_VERSION,
     BackendError,
     Candidate,
+    Plan,
     agentic_transform_prompt,
-    candidates_from_json,
     identify_prompt,
+    plan_from_json,
 )
 from telemetry import Telemetry
 
@@ -148,15 +149,17 @@ Run `cargo build` to confirm before finishing.
 
 
 def identify_candidates(
-    project: Path, manifest: dict[str, Any], config: dict[str, Any]
-) -> list[Candidate]:
-    limit = int(config.get("max_candidates", 1))
-    prompt = identify_prompt(config, limit)
+    project: Path,
+    manifest: dict[str, Any],
+    config: dict[str, Any],
+    hints: list[Candidate],
+) -> Plan:
+    prompt = identify_prompt(config, hints)
     result = _run_claude(
         prompt, project, allowed_tools=_READ_TOOLS, max_turns=8, timeout=300
     )
     text = _account("identify", prompt, result)
-    return candidates_from_json(text, limit)
+    return plan_from_json(text, hints)
 
 
 def transform_candidate(

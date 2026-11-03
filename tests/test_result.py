@@ -40,9 +40,9 @@ def test_result_family_registered() -> None:
 
 
 def test_identify_advertises_result_when_active() -> None:
-    p = common.identify_prompt({"abstractions": ["result"]}, 1)
+    p = common.identify_prompt({"abstractions": ["result"]}, [])
     assert "result" in p and "Result" in p and "Option" in p
-    c = common.identify_prompt({"abstractions": ["containers"]}, 1)
+    c = common.identify_prompt({"abstractions": ["containers"]}, [])
     assert "-> result" not in c  # excluded when the family is inactive
 
 

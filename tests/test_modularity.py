@@ -20,7 +20,7 @@ import pytest
 import claude_abstraction_recovery as claude
 import common
 import main
-from common import Candidate
+from common import Candidate, Plan
 
 
 def test_registry_default_is_all() -> None:
@@ -56,20 +56,52 @@ def test_kind_maps_derived_from_registry() -> None:
     )
 
 
-def test_candidates_from_json_rejects_missing_or_unknown_kind() -> None:
+def test_plan_from_json_rejects_missing_or_unknown_kind() -> None:
     # a well-formed candidate naming a registered kind parses
-    ok = common.candidates_from_json(
-        '[{"file": "a.rs", "function": "f", "kind": "vec"}]', 1
-    )
-    assert ok and ok[0].kind == "vec"
+    ok = common.plan_from_json('[{"file": "a.rs", "function": "f", "kind": "vec"}]', [])
+    assert ok.accepted and ok.accepted[0].kind == "vec"
     # NO explicit kind -> error (never silently defaulted to vec / containers)
     with pytest.raises(common.BackendError):
-        common.candidates_from_json('[{"file": "a.rs", "function": "f"}]', 1)
+        common.plan_from_json('[{"file": "a.rs", "function": "f"}]', [])
     # a kind outside every registered family -> error
     with pytest.raises(common.BackendError):
-        common.candidates_from_json(
-            '[{"file": "a.rs", "function": "f", "kind": "treap"}]', 1
+        common.plan_from_json(
+            '[{"file": "a.rs", "function": "f", "kind": "treap"}]', []
         )
+
+
+def test_plan_from_json_splits_decisions_and_tracks_hints() -> None:
+    hints = [
+        Candidate("result", "a.rs", "f_err", "status", source="analyzer"),
+        Candidate("drop", "a.rs", "s_free", "", source="analyzer"),
+    ]
+    reply = """[
+      {"file": "a.rs", "function": "s_new", "kind": "vec", "decision": "accept",
+       "reason": "owns its buffer"},
+      {"file": "a.rs", "function": "s_new", "kind": "vec", "decision": "accept"},
+      {"file": "a.rs", "function": "f_err", "kind": "result", "decision": "decline",
+       "reason": "subsumed by s_new"}
+    ]"""
+    plan = common.plan_from_json(reply, hints)
+    assert [(c.function, c.reason) for c in plan.accepted] == [
+        ("s_new", "owns its buffer")  # the repeat is dropped
+    ]
+    assert [(c.function, c.source) for c in plan.declined] == [("f_err", "analyzer")]
+    assert [c.function for c in plan.unaddressed] == ["s_free"]
+    with pytest.raises(common.BackendError):
+        common.plan_from_json(
+            '[{"file": "a.rs", "function": "f", "kind": "vec", "decision": "maybe"}]',
+            [],
+        )
+
+
+def test_identify_prompt_lists_hints() -> None:
+    hint = Candidate("result", "src/a.rs", "f_err", "status via st", source="analyzer")
+    prompt = common.identify_prompt({}, [hint])
+    assert "result | src/a.rs | f_err | status via st" in prompt
+    assert "hints, not instructions" in prompt
+    assert "hints, not instructions" not in common.identify_prompt({}, [])
+    assert "@@" not in prompt and "{" in prompt  # markers filled, braces unescaped
 
 
 def test_transform_prompt_dispatch_by_kind() -> None:
@@ -90,11 +122,11 @@ def test_transform_prompt_dispatch_by_kind() -> None:
 
 
 def test_identify_prompt_narrows_to_active_families() -> None:
-    allp = common.identify_prompt({}, 1)
+    allp = common.identify_prompt({}, [])
     assert "vec" in allp and "tagged_union" in allp
-    conly = common.identify_prompt({"abstractions": ["containers"]}, 1)
+    conly = common.identify_prompt({"abstractions": ["containers"]}, [])
     assert "vec" in conly and "tagged_union" not in conly
-    eonly = common.identify_prompt({"abstractions": ["enums"]}, 1)
+    eonly = common.identify_prompt({"abstractions": ["enums"]}, [])
     assert "tagged_union" in eonly and "-> vec" not in eonly
 
 
@@ -116,7 +148,9 @@ def test_containers_only_drops_tagged_union_and_skips_symbolic(
     monkeypatch.setattr(
         claude,
         "identify_candidates",
-        lambda *a, **k: [Candidate("tagged_union", "n.rs", "Node", "tu")],
+        lambda *a, **k: Plan(
+            accepted=[Candidate("tagged_union", "n.rs", "Node", "tu")]
+        ),
     )
     called = {"symbolic": False}
 
@@ -138,7 +172,6 @@ def test_containers_only_drops_tagged_union_and_skips_symbolic(
             "config": {
                 "backend": "claude",
                 "abstractions": ["containers"],
-                "max_candidates": 1,
             },
         }
     )

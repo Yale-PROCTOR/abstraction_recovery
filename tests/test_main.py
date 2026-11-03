@@ -7,8 +7,9 @@ Covered:
   forwards the input crate; the success path keeps the output dir;
 - one candidate at a time — a candidate that doesn't build after its repairs,
   or crashes the backend, is undone and the others are kept;
-- candidate selection — families take turns, so one family can't take every
-  slot;
+- the plan — analyzer candidates reach identify as hints; accepted
+  candidates are transformed in the plan's order, declined ones never; the
+  plan is recorded in the stage metadata;
 - quality descent — the gate is off by default (no refine); when on, it
   refines until clean, stops at `max_quality_iterations`, and reverts a refine
   that breaks the build to the last building version;
@@ -24,6 +25,12 @@ from pathlib import Path
 
 import claude_abstraction_recovery as claude
 import main
+from abstractions.base import Plan
+
+
+def _plan(*cands):
+    """A stubbed identify reply that accepts ``cands`` in order."""
+    return lambda *a, **k: Plan(accepted=list(cands))
 
 
 def _src(tmp: Path) -> Path:
@@ -49,7 +56,7 @@ def _cand() -> "main.Candidate":
 
 def test_backend_crash_fails_open(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
-    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
+    monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
 
     def boom(*a, **k):
         raise claude.ClaudeError(
@@ -66,7 +73,7 @@ def test_backend_crash_fails_open(tmp_path, monkeypatch):
 
 def test_validate_fail_fails_open(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
-    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
+    monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
     monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
     monkeypatch.setattr(claude, "repair_candidate", lambda *a, **k: None)
     monkeypatch.setattr(main, "validate", lambda p: (False, "build failed"))
@@ -80,7 +87,7 @@ def test_crash_with_on_give_up_fail_reports_failure_but_no_partial(
     tmp_path, monkeypatch
 ):
     src, dst = _src(tmp_path), tmp_path / "out"
-    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
+    monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
 
     def boom(*a, **k):
         raise claude.ClaudeError("boom")
@@ -94,7 +101,7 @@ def test_crash_with_on_give_up_fail_reports_failure_but_no_partial(
 
 def test_success_keeps_output(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
-    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
+    monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
     monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
     monkeypatch.setattr(main, "validate", lambda p: (True, ""))
 
@@ -137,7 +144,7 @@ def _seq(reports):
 
 
 def _stub_ok_transform(monkeypatch):
-    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
+    monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
     monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
     monkeypatch.setattr(main, "validate", lambda p: (True, ""))
 
@@ -190,7 +197,7 @@ def test_quality_gate_stops_at_max_iterations(tmp_path, monkeypatch):
 def test_refine_build_break_reverts_to_last_building_version(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
     cand = main.Candidate(kind="vec", file="src/lib.rs", function="f", description="d")
-    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [cand])
+    monkeypatch.setattr(claude, "identify_candidates", _plan(cand))
     monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
     monkeypatch.setattr(quality, "assess", lambda *a, **k: _dirty())
 
@@ -235,7 +242,7 @@ def _two_candidates(monkeypatch, second_transform):
     ``second_transform``. ``validate`` passes unless lib.rs says BROKEN."""
     a = main.Candidate(kind="vec", file="src/lib.rs", function="a", description="")
     b = main.Candidate(kind="vec", file="src/lib.rs", function="b", description="")
-    monkeypatch.setattr(claude, "identify_candidates", lambda *x, **k: [a, b])
+    monkeypatch.setattr(claude, "identify_candidates", _plan(a, b))
 
     def transform(project, cand, manifest, cfg):
         if cand.function == "a":
@@ -263,7 +270,7 @@ def test_failing_candidate_is_undone_and_earlier_one_kept(tmp_path, monkeypatch)
         (project / "src" / "extra.rs").write_text("// stray\n", encoding="utf-8")
 
     _two_candidates(monkeypatch, breaks)
-    out = main.run_stage(_envelope(src, dst, {"max_candidates": 2}))
+    out = main.run_stage(_envelope(src, dst))
     assert out["status"] == "success"
     assert (dst / "src" / "lib.rs").read_text(encoding="utf-8") == "// a recovered\n"
     assert not (dst / "src" / "extra.rs").exists()  # the whole candidate is undone
@@ -279,7 +286,7 @@ def test_backend_crash_in_one_candidate_keeps_the_others(tmp_path, monkeypatch):
         raise main.BackendError("max_turns")
 
     _two_candidates(monkeypatch, crashes)
-    out = main.run_stage(_envelope(src, dst, {"max_candidates": 2}))
+    out = main.run_stage(_envelope(src, dst))
     assert out["status"] == "success"
     assert (dst / "src" / "lib.rs").read_text(encoding="utf-8") == "// a recovered\n"
     assert "max_turns" in out["metadata"]["abstractions_rejected"][0]["reason"]
@@ -300,16 +307,14 @@ def test_quality_baseline_is_the_crate_before_each_candidate(tmp_path, monkeypat
         return _clean()
 
     monkeypatch.setattr(quality, "assess", assess)
-    out = main.run_stage(
-        _envelope(src, dst, {"max_candidates": 2, "quality_gate": True})
-    )
+    out = main.run_stage(_envelope(src, dst, {"quality_gate": True}))
     assert out["metrics"]["applied"] == 2
     assert baselines == ["// input\n", "// a recovered\n"]
 
 
 def test_all_candidates_rejected_falls_back_to_input(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
-    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
+    monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
     monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
     monkeypatch.setattr(claude, "repair_candidate", lambda *a, **k: None)
     monkeypatch.setattr(main, "validate", lambda p: (False, "build failed: E0308"))
@@ -332,41 +337,87 @@ def test_snapshot_restore_keeps_target_dir(tmp_path):
     assert (crate / "target" / "cache").read_text(encoding="utf-8") == "built"
 
 
-# --- candidate selection -------------------------------------------------------
+# --- the plan -------------------------------------------------------------------
 
 
-def test_families_take_turns(tmp_path):
-    from common import REGISTRY
+def test_analyzer_hints_reach_identify_and_plan_order_is_transform_order(
+    tmp_path, monkeypatch
+):
+    import common
 
-    def c(kind, fn):
-        return main.Candidate(kind=kind, file=f"{fn}.rs", function=fn, description="")
+    src, dst = _src(tmp_path), tmp_path / "out"
+    hint = main.Candidate("result", "a.rs", "f_err", "status", source="analyzer")
+    monkeypatch.setitem(common.SYMBOLIC_ANALYZERS, "result", lambda *a, **k: [hint])
+    for fam in ("enums", "raii", "generics"):
+        monkeypatch.setitem(common.SYMBOLIC_ANALYZERS, fam, lambda *a, **k: [])
+    seen = {}
+    vec = main.Candidate("vec", "a.rs", "s_new", "structure", reason="owns it")
+    moot = main.Candidate("result", "a.rs", "f_err", "status", "analyzer", "moot")
+    other = main.Candidate("drop", "a.rs", "s_free", "", source="analyzer")
 
-    symbolic = [
-        c("result", "r1"),
-        c("result", "r2"),
-        c("result", "r3"),
-        c("drop", "d1"),
-        c("drop", "d2"),
-        c("generic", "g1"),
+    def identify(project, manifest, config, hints):
+        seen["hints"] = hints
+        return Plan(accepted=[vec], declined=[moot], unaddressed=[other])
+
+    monkeypatch.setattr(claude, "identify_candidates", identify)
+    done = []
+    monkeypatch.setattr(
+        claude, "transform_candidate", lambda p, c, m, cfg: done.append(c.function)
+    )
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+
+    out = main.run_stage(_envelope(src, dst))
+    assert seen["hints"] == [hint]
+    assert done == ["s_new"]  # the declined hint is never transformed
+    assert out["metadata"]["plan"] == [
+        {
+            "kind": "vec",
+            "file": "a.rs",
+            "function": "s_new",
+            "source": "llm",
+            "decision": "accept",
+            "reason": "owns it",
+        },
+        {
+            "kind": "result",
+            "file": "a.rs",
+            "function": "f_err",
+            "source": "analyzer",
+            "decision": "decline",
+            "reason": "moot",
+        },
+        {
+            "kind": "drop",
+            "file": "a.rs",
+            "function": "s_free",
+            "source": "analyzer",
+            "decision": "not addressed",
+            "reason": "",
+        },
     ]
-    picked = main._select_candidates([], symbolic, list(REGISTRY), 3, False)
-    assert [x.function for x in picked] == ["r1", "d1", "g1"]
-    picked = main._select_candidates([], symbolic, list(REGISTRY), 5, False)
-    assert [x.function for x in picked] == ["r1", "d1", "g1", "r2", "d2"]
 
 
-def test_selection_dedups_and_orders_sources_within_a_turn(tmp_path):
-    from common import REGISTRY
-
-    vec = main.Candidate(kind="vec", file="a.rs", function="f", description="llm")
-    tu = main.Candidate(
-        kind="tagged_union", file="n.rs", function="Node", description=""
+def test_every_accepted_candidate_runs_in_plan_order(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    cands = [main.Candidate("result", "a.rs", f"f{i}", "") for i in range(6)]
+    monkeypatch.setattr(claude, "identify_candidates", _plan(*cands))
+    done = []
+    monkeypatch.setattr(
+        claude, "transform_candidate", lambda p, c, m, cfg: done.append(c.function)
     )
-    dup = main.Candidate(
-        kind="tagged_union", file="n.rs", function="Node", description="llm"
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    out = main.run_stage(_envelope(src, dst))
+    assert done == [f"f{i}" for i in range(6)]  # no cap
+    assert out["metrics"]["applied"] == 6
+
+
+def test_plan_with_nothing_accepted_skips_and_keeps_the_plan(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    declined = main.Candidate("vec", "a.rs", "l_new", "", reason="hands out nodes")
+    monkeypatch.setattr(
+        claude, "identify_candidates", lambda *a, **k: Plan(declined=[declined])
     )
-    llm, sym = [vec, dup], [tu]
-    assert main._select_candidates(llm, sym, list(REGISTRY), 1, False) == [vec]
-    assert main._select_candidates(llm, sym, list(REGISTRY), 1, True) == [tu]
-    both = main._select_candidates(llm, sym, list(REGISTRY), 5, False)
-    assert both == [vec, tu]  # the duplicate keeps the analyzer's version
+    out = main.run_stage(_envelope(src, dst))
+    assert out["status"] == "skipped"
+    assert out["metadata"]["plan"][0]["decision"] == "decline"
+    assert out["metadata"]["plan"][0]["reason"] == "hands out nodes"
