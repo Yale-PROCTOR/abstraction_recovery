@@ -376,9 +376,10 @@ def find_clone_families(project: Path, limit: int = 1) -> list[Candidate]:
     return out[:limit]
 
 
-#: family name -> its symbolic DETECTION analyzer (deterministic candidate hints
-#: injected into identify). ``main`` runs the active families' analyzers and merges
-#: their hints with the LLM candidates. Add an entry when a family gets an analyzer.
+#: family name -> its symbolic DETECTION analyzer (deterministic candidates). The
+#: identify prompt doesn't see them: ``main`` runs the active families' analyzers
+#: after identify and merges their candidates with the LLM's. Add an entry when a
+#: family gets an analyzer.
 SYMBOLIC_ANALYZERS = {
     "enums": find_tagged_unions,
     "result": find_result_sentinels,
