@@ -58,7 +58,7 @@ def test_facade_triggers_a_refine_and_is_explained(tmp_path, monkeypatch):
             }
         },
     )
-    r = quality.assess(src, dst, "src/heap.rs")
+    r = quality.assess(src, dst)
     assert r.available and r.needs_repair()
     assert (r.residual_unsafe, r.net_unsafe) == (4, -6)
     text = r.render_critique()
@@ -81,7 +81,7 @@ def test_clean_recovery_needs_no_refine(tmp_path, monkeypatch):
             }
         },
     )
-    r = quality.assess(src, dst, "src/heap.rs")
+    r = quality.assess(src, dst)
     assert not r.needs_repair() and r.render_critique() == ""
     assert r.needs_repair(residual_threshold=3)  # an explicit threshold still applies
 
@@ -101,14 +101,14 @@ def test_added_allocation_triggers_a_refine_and_mentions_new_unsafe(
             }
         },
     )
-    r = quality.assess(src, dst, "src/a.rs")
+    r = quality.assess(src, dst)
     assert r.needs_repair()
     text = r.render_critique()
     assert "more malloc/free than before (1 -> 2)" in text
     assert "3 more `unsafe`" in text
 
 
-def test_abi_breaks_and_wandering_are_critiqued(tmp_path, monkeypatch):
+def test_abi_breaks_are_critiqued_but_other_files_are_not(tmp_path, monkeypatch):
     src, dst = _crates(tmp_path, "src/a.rs", "src/b.rs")
     _stub(
         monkeypatch,
@@ -130,20 +130,21 @@ def test_abi_breaks_and_wandering_are_critiqued(tmp_path, monkeypatch):
             for rel in ("src/a.rs", "src/b.rs")
         },
     )
-    r = quality.assess(src, dst, "src/a.rs")
-    assert r.abi_layouts == ["Point"] and r.wandering_files == ["src/b.rs"]
+    r = quality.assess(src, dst)
+    assert r.abi_layouts == ["Point"]
     text = r.render_critique()
-    for expected in ("old_fn", "scale", "Point", "src/b.rs"):
+    for expected in ("old_fn", "scale", "Point"):
         assert expected in text
+    assert "src/b.rs" not in text  # editing another file is not a problem
 
 
 def test_missing_tool_is_fail_open(tmp_path, monkeypatch):
     src, dst = _crates(tmp_path, "src/a.rs")
     _stub(monkeypatch, diff=None)
-    r = quality.assess(src, dst, "src/a.rs")
+    r = quality.assess(src, dst)
     assert not r.available and not r.needs_repair() and r.render_critique() == ""
     _stub(monkeypatch, diff={"touched_files": ["src/a.rs"], "abi": {}}, files=None)
-    assert not quality.assess(src, dst, "src/a.rs").available
+    assert not quality.assess(src, dst).available
 
 
 def test_new_internal_unsafe_alone_does_not_trigger(tmp_path, monkeypatch):
@@ -160,5 +161,5 @@ def test_new_internal_unsafe_alone_does_not_trigger(tmp_path, monkeypatch):
             }
         },
     )
-    r = quality.assess(src, dst, "src/slist.rs")
+    r = quality.assess(src, dst)
     assert r.files[0].added_unsafe == 1 and not r.needs_repair()

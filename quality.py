@@ -70,8 +70,6 @@ class FileSignals:
 class QualityReport:
     available: bool = True
     touched_files: list[str] = field(default_factory=list)
-    #: touched files other than the candidate's own file
-    wandering_files: list[str] = field(default_factory=list)
     abi_removed: list[str] = field(default_factory=list)
     abi_changed: list[str] = field(default_factory=list)
     #: crate types passed by value whose layout changed (C sees those)
@@ -87,20 +85,22 @@ class QualityReport:
         return sum(f.residual_unsafe - f.base_unsafe for f in self.files)
 
     def needs_repair(self, *, residual_threshold: int | None = None) -> bool:
-        """Refine when the recovery broke the C API, wandered into other files,
-        left a facade, or added C allocation; or when the residual ``unsafe``
-        exceeds an explicit threshold.
+        """Refine when the recovery broke the C API, left a facade, or added C
+        allocation; or when the residual ``unsafe`` exceeds an explicit
+        threshold.
 
         Not triggers on their own: the residual ``unsafe`` (the amount the C
         boundary needs is unknown) and new ``unsafe`` outside the ``extern "C"``
         functions (a recovered ``impl Drop`` needs ``Box::from_raw``, for
         example). That location count is a heuristic, so it is only mentioned
-        in a critique something else triggered."""
+        in a critique something else triggered.
+
+        Edits to files other than the candidate's are not a trigger either: a
+        candidate that changes a signature has to update its callers, and the
+        build and the test vectors already catch edits that break something."""
         if not self.available:
             return False
         if self.abi_removed or self.abi_changed or self.abi_layouts:
-            return True
-        if self.wandering_files:
             return True
         if any(f.is_facade or f.added_alloc for f in self.files):
             return True
@@ -147,12 +147,6 @@ class QualityReport:
                     'outside the `extern "C"` functions than before. Keep only the ones '
                     "that are needed."
                 )
-        if self.wandering_files:
-            lines.append(
-                f"- These files were edited but are not part of the target: "
-                f"{', '.join(self.wandering_files)}. Undo changes that the recovery does "
-                "not need."
-            )
         if not lines:
             return ""
         header = (
@@ -190,11 +184,9 @@ def _file_unsafe(crate: Path, rel: str) -> int:
     return int(stats.get("unsafe_score", 0)) if isinstance(stats, dict) else 0
 
 
-def assess(
-    src_crate: Path, dst_crate: Path, candidate_file: str | None = None, **_: Any
-) -> QualityReport:
-    """Measure ``dst_crate`` (after a candidate) against ``src_crate`` (the stage
-    input), over the files the recovery touched."""
+def assess(src_crate: Path, dst_crate: Path, **_: Any) -> QualityReport:
+    """Measure ``dst_crate`` (after a candidate) against ``src_crate`` (the crate
+    before it), over the files the candidate touched."""
     diff = _json_tool(
         "diff_metrics", ["--before", str(src_crate), "--after", str(dst_crate)]
     )
@@ -233,7 +225,6 @@ def assess(
     return QualityReport(
         available=True,
         touched_files=touched,
-        wandering_files=[f for f in touched if candidate_file and f != candidate_file],
         abi_removed=list(abi.get("removed", [])),
         abi_changed=[str(c.get("name", "")) for c in abi.get("changed", [])],
         # Without the C headers the stage cannot tell which pointed-to types C

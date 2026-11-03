@@ -127,7 +127,7 @@ def _clean() -> "quality.QualityReport":
 def _seq(reports):
     it = iter(reports)
 
-    def fake(src, dst, candidate_file=None, **kw):
+    def fake(src, dst, **kw):
         try:
             return next(it)
         except StopIteration:
@@ -286,8 +286,7 @@ def test_backend_crash_in_one_candidate_keeps_the_others(tmp_path, monkeypatch):
 
 
 def test_quality_baseline_is_the_crate_before_each_candidate(tmp_path, monkeypatch):
-    # Otherwise a later candidate's critique calls the earlier ones' edits
-    # wandering and asks the backend to undo them.
+    # Otherwise a later candidate is judged on the earlier ones' edits too.
     src, dst = _src(tmp_path), tmp_path / "out"
 
     def second(project):
@@ -296,7 +295,7 @@ def test_quality_baseline_is_the_crate_before_each_candidate(tmp_path, monkeypat
     _two_candidates(monkeypatch, second)
     baselines = []
 
-    def assess(before, after, candidate_file=None, **kw):
+    def assess(before, after, **kw):
         baselines.append((before / "src" / "lib.rs").read_text(encoding="utf-8"))
         return _clean()
 

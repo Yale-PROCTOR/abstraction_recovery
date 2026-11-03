@@ -71,7 +71,7 @@ and `llm` follow the same identify → transform → validate → repair flow):
 5. **Refine (optional)** — with `quality_gate = true`, a candidate that builds
    is checked by `quality.py`, and problems are sent back to the backend as a
    critique, up to `max_quality_iterations` times. It looks for a broken C
-   API, edits to unrelated files, a "facade" (a std collection adopted while
+   API, a "facade" (a std collection adopted while
    the raw-pointer fields or `malloc`/`free` it replaces are still there), and
    added C allocation. It uses `diff_metrics` and `measure_unsafety` from the
    parent repo's `tools/` and `facade_signals` from this repo's `tools/`. A

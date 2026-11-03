@@ -92,7 +92,7 @@ def _refine_loop(
     refine = getattr(backend, "refine_candidate", None) or backend.repair_candidate
     log: list[dict[str, str]] = []
     for _ in range(max_q):
-        report = quality.assess(base, dst, candidate.file)
+        report = quality.assess(base, dst)
         if not report.needs_repair(residual_threshold=threshold):
             break
         critique = report.render_critique()
@@ -283,7 +283,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                 }
                 if config.get("quality_gate"):
                     # Judge this candidate against the crate as it was before
-                    # it, so earlier candidates' edits don't count as wandering.
+                    # it, so earlier candidates' edits aren't counted as its own.
                     log = _refine_loop(backend, snap.copy, dst, candidate, config)
                     entry["refines"] = sum(r["outcome"] == "kept" for r in log)
                     entry["refine_log"] = log
