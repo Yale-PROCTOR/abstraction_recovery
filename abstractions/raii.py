@@ -38,8 +38,9 @@ object is shared with a hand-written count.
 DECLINE when ownership is NOT clear-cut: an INTRUSIVE free (the freed memory is the
 caller's, reached by `container_of`), an allocator / memory pool / arena, or any
 case where the same pointer may be freed on some paths and escape on others (double
--free / use-after-free risk). When unsure, do not report it -- correctness here is
-a safety property."""
+-free / use-after-free risk). An API that also frees single nodes (a remove that
+frees one entry) is NOT ambiguous when every path frees each node exactly once. If
+no disqualifier clearly applies, report it: the build and test vectors check it."""
 
 # One agentic template for both kinds; it branches on {target} (Drop vs Rc). Takes
 # {function} {file} {target}; no single-shot variant (ownership is whole-crate).
@@ -63,7 +64,8 @@ Rules:
 - Do this ONLY when ownership is CLEAR: the type allocates and solely owns the
   memory and it is freed exactly once per instance. If aliasing or ownership is
   ambiguous (a pointer that may be freed on one path and escape on another), STOP
-  and change nothing -- correctness here is a safety property.
+  and change nothing -- correctness here is a safety property. Other API
+  functions freeing single nodes is not ambiguity when each node is freed once.
 - Preserve the EXACT public API: every `extern "C"` / `#[no_mangle]` function keeps
   its signature and linkage (the `*_free` symbol stays, now a thin wrapper), and
   observable behavior is unchanged.

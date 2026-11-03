@@ -33,7 +33,9 @@ representative function (one that returns the status code / the nullable pointer
 Report it only when the recovery stays INTERNAL -- the code/pointer remains the
 `extern "C"` return. DECLINE if the status value is itself the observable contract
 in a way a `Result` cannot reproduce at the boundary, or if the "error code" is
-really a normal data return rather than a success/failure signal."""
+really a normal data return rather than a success/failure signal. Also decline
+when there is nothing to collapse: a single check-and-return, with no chain of
+checks, no `goto cleanup` ladder and no Rust caller that could use `?`."""
 
 _TRANSFORM_AGENTIC = """\
 In this Rust crate (C2Rust+CRAT output), recover idiomatic error handling in

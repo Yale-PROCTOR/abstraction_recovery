@@ -39,12 +39,17 @@ and `llm` follow the same identify → transform → validate → repair flow):
 2. **Plan** — runs `claude` (read-only) to survey the crate, with the detector
    hints in the prompt. It judges every candidate, its own finds and every
    hint, against the families' tests and accepts or declines each one with a
-   one-line reason. It is a **strict judge**: it declines a candidate when the
-   swap wouldn't be clean, such as no faithful std match (Bloom filter, memory
+   one-line reason. It declines a candidate only when a disqualifier clearly
+   applies, such as no faithful std match (Bloom filter, memory
    pool/arena, intrusive structure), an API that hands out **pointers into
    internal nodes** (`*mut Node`, `->next`) or **exposes the raw backing
    store** (a `get_buffer`/`*_raw` accessor), or a candidate another one makes
-   moot. The accepted candidates come back in the order to apply them:
+   moot. A recovery that breaks a test vector is dropped at the gate, but a
+   declined one is never tried, so when in doubt it accepts. Needing
+   `unsafe` at the `extern "C"` boundary, such as calling a caller-supplied C
+   comparator, is not a reason to decline. A candidate declined as moot names
+   the one that subsumes it (`subsumed_by`); if that one isn't applied, the
+   moot one is tried right after it and listed under `abstractions_revived`. The accepted candidates come back in the order to apply them:
    structure-level recoveries (containers, `tagged_union`, `generic`) before
    function-level ones (`result`, `option`, `drop`, `rc`), then by impact.
    Every candidate goes forward in that order; there is no candidate cap. The
@@ -57,9 +62,14 @@ and `llm` follow the same identify → transform → validate → repair flow):
    **only** that data structure's definition and its uses — other code is
    left untouched even if unidiomatic or unsafe (those belong to other
    stages, and it keeps each stage's metric delta cleanly attributable).
-   Every transform prompt lets the model decline: if the recovery wouldn't be
-   clean or safe, or an earlier candidate already replaced what this one
-   names, it changes nothing and ends its reply with `DECLINED: <reason>`. A
+   Consecutive `result` or `option` candidates in the same file (up to
+   `batch_size`) are transformed in one call, which costs less than a call
+   each and lets `?` carry errors between them; the model declines a member
+   with a `DECLINED: <function>: <reason>` line and recovers the rest.
+   Every transform prompt lets the model decline: if the recovery can't be
+   done without changing an `extern "C"` signature or the observable
+   behavior, or an earlier candidate already replaced what this one names, it
+   changes nothing and ends its reply with `DECLINED: <reason>`. A
    declined candidate, one whose transform changed nothing, and one whose
    function or type no longer appears in the crate (skipped without a call)
    are listed under `abstractions_declined`, not applied. With no candidate
@@ -111,8 +121,8 @@ Invoked as `python3 main.py --input <envelope.json> --output <out.json>`.
 Produces `rust_project`. Self-reports `models`, `usage`, and `prompts`, the
 counts `candidates` / `applied` / `rejected` / `declined`, the `plan` (every
 candidate with its `source`, `decision` and `reason`), and which candidates
-were `abstractions_applied`, `abstractions_rejected` and
-`abstractions_declined` (with the reason). With
+were `abstractions_applied`, `abstractions_rejected`,
+`abstractions_declined` (with the reason) and `abstractions_revived`. With
 `quality_gate`, each applied candidate also lists its `refine_log`: the critique
 behind every refine and whether it was kept or undone.
 
@@ -124,6 +134,7 @@ behind every refine and whether it was kept or undone.
 | `abstractions` | all | families to look for: subset of `containers`, `enums`, `result`, `raii`, `generics` |
 | `symbolic` | `true` | run the families' symbolic detectors (per family: `symbolic_<family>`) |
 | `max_repair_iterations` | `3` | repair attempts per candidate |
+| `batch_size` | `8` | most same-file `result`/`option` candidates in one transform call |
 | `quality_gate` | `false` | refine a candidate that builds with a critique from `quality.py` |
 | `max_quality_iterations` | `2` | refine attempts per candidate |
 | `residual_threshold` | unset | also refine while the touched files' `unsafe` score is above this |

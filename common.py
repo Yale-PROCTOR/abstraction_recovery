@@ -63,7 +63,7 @@ ALL_KINDS: frozenset[str] = base.active_kinds(list(REGISTRY))
 #: bump when any family's prompt wording changes. v10 and earlier were a single
 #: monolithic prompt; v11 is the same content assembled from the modular registry;
 #: v12 takes the analyzer candidates as hints and returns an ordered plan.
-IDENTIFY_VERSION = 12
+IDENTIFY_VERSION = 13
 
 #: default (all-families) identify prompt with no analyzer hints. Config-scoped
 #: assembly is ``identify_prompt()``.
@@ -115,18 +115,35 @@ def _target_for(candidate: Candidate) -> str:
     return _module_for(candidate).kind_target[candidate.kind]
 
 
-#: appended to every family's transform prompt: the way out when a candidate
-#: doesn't fit. ``decline_reason`` reads the line back from the reply.
-_DECLINE_AGENTIC = """\
-- If, on reading the code, this recovery would not be clean or safe, or an
-  earlier recovery already replaced or removed what `{function}` names, change
-  NOTHING and end your reply with one line: `DECLINED: <one-line reason>`.
+#: appended to every family's transform prompt: what counts as boundary
+#: ``unsafe``, and the way out when a candidate can't be recovered.
+#: ``decline_reason`` reads the decline line back from the reply.
+_BOUNDARY = """\
+- Boundary `unsafe` is allowed: calling a function pointer the C caller supplied
+  (a comparator, a hash or free callback) and reading or writing through a
+  pointer the caller passed in. Keep it in small helpers (an `Ord` impl, a
+  closure) so the recovered structure itself is safe.
 """
-_DECLINE_SINGLE = """
-Exception: if, on reading the code, this recovery would not be clean or safe,
-or an earlier recovery already replaced or removed what `{function}` names,
-reply with ONLY one line instead of the file: `DECLINED: <one-line reason>`.
+_DECLINE_AGENTIC = (
+    _BOUNDARY
+    + """\
+- Decline only if the recovery can't be done without changing an `extern "C"`
+  signature or the observable behavior, or an earlier recovery already replaced
+  or removed what `{function}` names. A partial recovery beats none, and the test
+  vectors check it. To decline, change NOTHING and end your reply with one line:
+  `DECLINED: <one-line reason>`.
 """
+)
+_DECLINE_SINGLE = (
+    "\n"
+    + _BOUNDARY
+    + """
+Exception: if the recovery can't be done without changing an `extern "C"`
+signature or the observable behavior, or an earlier recovery already replaced or
+removed what `{function}` names, reply with ONLY one line instead of the file:
+`DECLINED: <one-line reason>`.
+"""
+)
 _DECLINED = re.compile(r"^[\s`*]*DECLINED:\s*(.*?)[\s`*]*$", re.MULTILINE)
 
 
@@ -137,11 +154,57 @@ def decline_reason(reply: str) -> str | None:
     return (found[-1] or "declined") if found else None
 
 
+def declined_members(reply: str, names: list[str]) -> dict[str, str]:
+    """For a batch transform, the members the reply declined one by one, from
+    its ``DECLINED: <function>: <reason>`` lines, by function name."""
+    out: dict[str, str] = {}
+    for line in _DECLINED.findall(reply):
+        name, _, why = line.partition(":")
+        if name.strip(" `") in names:
+            out[name.strip(" `")] = why.strip() or "declined"
+    return out
+
+
+#: function-level kinds: consecutive accepted candidates of one of these kinds
+#: in the same file are transformed in one call, which costs less than one call
+#: each and lets ``?`` carry errors between them.
+BATCHED_KINDS = frozenset({"result", "option"})
+
+
+def batch_candidate(members: list[Candidate]) -> Candidate:
+    """One candidate standing for ``members`` (same kind and file) in a single
+    transform call: its ``function`` lists theirs, comma-separated."""
+    if len(members) == 1:
+        return members[0]
+    return replace(
+        members[0],
+        function=", ".join(m.function for m in members),
+        description="; ".join(m.description for m in members if m.description),
+    )
+
+
+def _is_batch(candidate: Candidate) -> bool:
+    return ", " in candidate.function
+
+
+_BATCH_AGENTIC = """\
+- `{function}` names several functions. Recover each one in this pass, and
+  propagate with `?` where one calls another. Leave any that doesn't fit
+  unchanged and end your reply with one line for each:
+  `DECLINED: <function>: <one-line reason>`.
+"""
+_BATCH_SINGLE = """
+`{function}` names several functions: recover each one in this file, and leave
+any that doesn't fit unchanged.
+"""
+
+
 def agentic_transform_prompt(candidate: Candidate) -> str:
     """The agentic (claude/opencode) transform prompt for a candidate, from the
     family that owns its kind, with the shared decline rule."""
     mod = _module_for(candidate)
-    return (mod.transform_agentic + _DECLINE_AGENTIC).format(
+    batch = _BATCH_AGENTIC if _is_batch(candidate) else ""
+    return (mod.transform_agentic + batch + _DECLINE_AGENTIC).format(
         function=candidate.function, file=candidate.file, target=_target_for(candidate)
     )
 
@@ -152,7 +215,8 @@ def single_transform_prompt(candidate: Candidate, content: str) -> str | None:
     mod = _module_for(candidate)
     if mod.transform_single is None:
         return None
-    return (mod.transform_single + _DECLINE_SINGLE).format(
+    batch = _BATCH_SINGLE if _is_batch(candidate) else ""
+    return (mod.transform_single + batch + _DECLINE_SINGLE).format(
         function=candidate.function,
         file=candidate.file,
         target=_target_for(candidate),
@@ -207,6 +271,7 @@ def _candidate(item: dict[str, Any]) -> Candidate | None:
         function=str(item["function"]),
         description=str(item.get("description", "")),
         reason=str(item.get("reason", "")),
+        subsumed_by=str(item.get("subsumed_by") or ""),
     )
 
 

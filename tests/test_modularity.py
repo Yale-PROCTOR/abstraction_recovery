@@ -207,3 +207,30 @@ def test_decline_reason_reads_the_last_declined_line() -> None:
     assert common.decline_reason("`DECLINED: nodes escape`") == "nodes escape"
     assert common.decline_reason("**DECLINED:** x\nDECLINED: y") == "y"
     assert common.decline_reason("DECLINED:") == "declined"
+
+
+def test_transform_prompts_allow_boundary_unsafe_and_batches() -> None:
+    one = Candidate(kind="result", file="a.rs", function="f", description="")
+    assert "function pointer the C caller supplied" in common.agentic_transform_prompt(
+        one
+    )
+    assert "names several functions" not in common.agentic_transform_prompt(one)
+    two = common.batch_candidate([one, Candidate("result", "a.rs", "g", "")])
+    assert two.function == "f, g"
+    assert "DECLINED: <function>:" in common.agentic_transform_prompt(two)
+    single = common.single_transform_prompt(two, "x")
+    assert single is not None and "names several functions" in single
+
+
+def test_declined_members_reads_per_function_lines() -> None:
+    reply = "ok\nDECLINED: `g`: no chain\nDECLINED: h: not a member"
+    assert common.declined_members(reply, ["f", "g"]) == {"g": "no chain"}
+
+
+def test_plan_from_json_reads_subsumed_by() -> None:
+    plan = common.plan_from_json(
+        '[{"file": "a.rs", "function": "ins", "kind": "result",'
+        ' "decision": "decline", "subsumed_by": "heap_new"}]',
+        [],
+    )
+    assert plan.declined[0].subsumed_by == "heap_new"
