@@ -73,14 +73,16 @@ def _backend(name: str):
 
 
 def _refine_loop(
-    backend: Any, src: Path, dst: Path, candidate: Candidate, config: dict[str, Any]
+    backend: Any, base: Path, dst: Path, candidate: Candidate, config: dict[str, Any]
 ) -> list[dict[str, str]]:
     """Self-diagnostic quality descent (opt-in via ``quality_gate``): while
     ``quality.assess`` finds problems in the just-recovered crate, re-prompt the
-    backend with its critique and re-validate. Fail-open: a refine that errors
-    or breaks the build is undone (the whole crate, not just the candidate's
-    file, since an agentic backend may edit others) and the loop stops, so the
-    descent never sinks a valid recovery.
+    backend with its critique and re-validate. ``base`` is the crate as it was
+    before this candidate, so only this candidate's edits are judged.
+
+    Fail-open: a refine that errors or breaks the build is undone (the whole
+    crate, not just the candidate's file, since an agentic backend may edit
+    others) and the loop stops, so the descent never sinks a valid recovery.
 
     Returns one record per refine attempted: the critique sent, and its
     ``outcome`` -- ``kept``, ``build_failed`` or ``backend_error`` (both undone)
@@ -90,7 +92,7 @@ def _refine_loop(
     refine = getattr(backend, "refine_candidate", None) or backend.repair_candidate
     log: list[dict[str, str]] = []
     for _ in range(max_q):
-        report = quality.assess(src, dst, candidate.file)
+        report = quality.assess(base, dst, candidate.file)
         if not report.needs_repair(residual_threshold=threshold):
             break
         critique = report.render_critique()
@@ -275,15 +277,17 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                         }
                     )
                     continue
-            entry: dict[str, Any] = {
-                "kind": candidate.kind,
-                "function": candidate.function,
-            }
-            if config.get("quality_gate"):
-                log = _refine_loop(backend, src, dst, candidate, config)
-                entry["refines"] = sum(r["outcome"] == "kept" for r in log)
-                entry["refine_log"] = log
-            applied.append(entry)
+                entry: dict[str, Any] = {
+                    "kind": candidate.kind,
+                    "function": candidate.function,
+                }
+                if config.get("quality_gate"):
+                    # Judge this candidate against the crate as it was before
+                    # it, so earlier candidates' edits don't count as wandering.
+                    log = _refine_loop(backend, snap.copy, dst, candidate, config)
+                    entry["refines"] = sum(r["outcome"] == "kept" for r in log)
+                    entry["refine_log"] = log
+                applied.append(entry)
     except BackendError as exc:
         # Identify crashed or ran out of budget (an LLM/API error, a bad reply).
         # Give up: the handling below never leaves partially-edited code behind

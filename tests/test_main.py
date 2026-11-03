@@ -285,6 +285,29 @@ def test_backend_crash_in_one_candidate_keeps_the_others(tmp_path, monkeypatch):
     assert "max_turns" in out["metadata"]["abstractions_rejected"][0]["reason"]
 
 
+def test_quality_baseline_is_the_crate_before_each_candidate(tmp_path, monkeypatch):
+    # Otherwise a later candidate's critique calls the earlier ones' edits
+    # wandering and asks the backend to undo them.
+    src, dst = _src(tmp_path), tmp_path / "out"
+
+    def second(project):
+        (project / "src" / "b.rs").write_text("// b recovered\n", encoding="utf-8")
+
+    _two_candidates(monkeypatch, second)
+    baselines = []
+
+    def assess(before, after, candidate_file=None, **kw):
+        baselines.append((before / "src" / "lib.rs").read_text(encoding="utf-8"))
+        return _clean()
+
+    monkeypatch.setattr(quality, "assess", assess)
+    out = main.run_stage(
+        _envelope(src, dst, {"max_candidates": 2, "quality_gate": True})
+    )
+    assert out["metrics"]["applied"] == 2
+    assert baselines == ["// input\n", "// a recovered\n"]
+
+
 def test_all_candidates_rejected_falls_back_to_input(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
     monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [_cand()])
