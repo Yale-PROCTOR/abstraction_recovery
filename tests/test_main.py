@@ -537,3 +537,55 @@ def test_present_matches_whole_identifiers_outside_target(tmp_path):
     assert not _real_present(crate, "heap_insert")
     assert _real_present(crate, "heap_insert_all")
     assert _real_present(crate, "list_node_{int,double}")  # not an identifier: try it
+
+
+# --- budget ---------------------------------------------------------------------
+
+
+def test_cost_budget_stops_before_a_candidate_that_would_not_fit(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    cands = [main.Candidate("result", "a.rs", f"f{i}", "") for i in range(4)]
+    monkeypatch.setattr(claude, "identify_candidates", _plan(*cands))
+    spent = {"usd": 0.0}
+    monkeypatch.setattr(claude, "tail", lambda: {"usage": {"cost_usd": spent["usd"]}})
+
+    def transform(project, cand, manifest, cfg):
+        spent["usd"] += 1.0  # each candidate costs $1
+        return _touch(project)
+
+    monkeypatch.setattr(claude, "transform_candidate", transform)
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    out = main.run_stage(_envelope(src, dst, {"max_usd": 2.5}))
+    # f0 ($1), f1 ($2); a third would reach $3 > $2.50
+    assert [a["function"] for a in out["metadata"]["abstractions_applied"]] == [
+        "f0",
+        "f1",
+    ]
+    assert [c["function"] for c in out["metadata"]["abstractions_not_attempted"]] == [
+        "f2",
+        "f3",
+    ]
+    assert out["metadata"]["budget_stop"].startswith("cost budget")
+
+
+def test_time_budget_defaults_to_the_stage_timeout_less_a_margin(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
+    calls: list[str] = []
+    monkeypatch.setattr(claude, "transform_candidate", _recorder(calls))
+    env = _envelope(src, dst)
+    env["framework"] = {"timeout_s": main._TIME_MARGIN_S}  # leaves no time
+    out = main.run_stage(env)
+    assert calls == [] and out["status"] == "skipped"
+    assert out["metadata"]["budget_stop"].startswith("time budget")
+    assert "time budget" in out["metadata"]["reason"]
+
+
+def test_budget_config_overrides_the_framework_budget():
+    env = {"config": {"max_usd": 3}, "framework": {"budget": {"max_usd": 9}}}
+    budget = main._Budget.from_envelope(env, claude)
+    assert budget.max_usd == 3.0 and budget.max_s is None
+    env = {"config": {}, "framework": {"budget": {"max_usd": 9}, "timeout_s": 3600}}
+    budget = main._Budget.from_envelope(env, claude)
+    assert budget.max_usd == 9.0 and budget.max_s == 3600 - main._TIME_MARGIN_S
+    assert main._Budget.from_envelope({"config": {}}, claude).stop_reason() is None

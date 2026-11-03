@@ -62,7 +62,11 @@ and `llm` follow the same identify → transform → validate → repair flow):
    names, it changes nothing and ends its reply with `DECLINED: <reason>`. A
    declined candidate, one whose transform changed nothing, and one whose
    function or type no longer appears in the crate (skipped without a call)
-   are listed under `abstractions_declined`, not applied.
+   are listed under `abstractions_declined`, not applied. With no candidate
+   cap, a cost and a time budget bound the loop: before each candidate the
+   stage checks that one more, as costly and as slow as the worst so far,
+   still fits. When it doesn't, the rest of the plan is listed under
+   `abstractions_not_attempted` with the `budget_stop` reason.
 4. **Validate + repair** — `cargo build`; on failure, feed the compiler
    errors back to `claude` and retry, up to `max_repair_iterations`.
    Candidates are applied one at a time, each starting from the crate the
@@ -118,6 +122,8 @@ behind every refine and whether it was kept or undone.
 | `quality_gate` | `false` | refine a candidate that builds with a critique from `quality.py` |
 | `max_quality_iterations` | `2` | refine attempts per candidate |
 | `residual_threshold` | unset | also refine while the touched files' `unsafe` score is above this |
+| `max_usd` | `framework.budget.max_usd` | stop before a candidate that, costing as much as the costliest so far, would pass this |
+| `time_budget_s` | stage timeout − 300 s | the same limit on time, leaving room for the final build |
 | `on_give_up` | `"skip"` | `skip` = fail-open (forward input) \| `fail` |
 
 ## Implementation
