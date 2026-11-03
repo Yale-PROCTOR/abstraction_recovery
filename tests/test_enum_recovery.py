@@ -131,10 +131,16 @@ def test_symbolic_tagged_union_is_a_hint(tmp_path, monkeypatch) -> None:
     # patch the enums family's analyzer in the shared registry
     monkeypatch.setitem(common.SYMBOLIC_ANALYZERS, "enums", lambda *a, **k: [tu])
     monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    monkeypatch.setattr(main, "_present", lambda crate, name: True)
     done: list[str] = []
-    monkeypatch.setattr(
-        claude, "transform_candidate", lambda p, c, m, cfg: done.append(c.kind)
-    )
+
+    def transform(project, cand, manifest, cfg):
+        done.append(cand.kind)
+        lib = project / "src" / "lib.rs"
+        lib.write_text(lib.read_text(encoding="utf-8") + "// edit\n", encoding="utf-8")
+        return ""
+
+    monkeypatch.setattr(claude, "transform_candidate", transform)
 
     # scope to containers+enums so other families' analyzers don't shell on the fixture
     main.run_stage(

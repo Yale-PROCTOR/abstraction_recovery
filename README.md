@@ -57,6 +57,12 @@ and `llm` follow the same identify → transform → validate → repair flow):
    **only** that data structure's definition and its uses — other code is
    left untouched even if unidiomatic or unsafe (those belong to other
    stages, and it keeps each stage's metric delta cleanly attributable).
+   Every transform prompt lets the model decline: if the recovery wouldn't be
+   clean or safe, or an earlier candidate already replaced what this one
+   names, it changes nothing and ends its reply with `DECLINED: <reason>`. A
+   declined candidate, one whose transform changed nothing, and one whose
+   function or type no longer appears in the crate (skipped without a call)
+   are listed under `abstractions_declined`, not applied.
 4. **Validate + repair** — `cargo build`; on failure, feed the compiler
    errors back to `claude` and retry, up to `max_repair_iterations`.
    Candidates are applied one at a time, each starting from the crate the
@@ -94,9 +100,10 @@ Invoked as `python3 main.py --input <envelope.json> --output <out.json>`.
 | `test_package` | optional |
 
 Produces `rust_project`. Self-reports `models`, `usage`, and `prompts`, the
-counts `candidates` / `applied` / `rejected`, the `plan` (every candidate with
-its `source`, `decision` and `reason`), and which candidates were
-`abstractions_applied` and `abstractions_rejected` (with the reason). With
+counts `candidates` / `applied` / `rejected` / `declined`, the `plan` (every
+candidate with its `source`, `decision` and `reason`), and which candidates
+were `abstractions_applied`, `abstractions_rejected` and
+`abstractions_declined` (with the reason). With
 `quality_gate`, each applied candidate also lists its `refine_log`: the critique
 behind every refine and whether it was kept or undone.
 

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import shutil
 import sys
 import tempfile
@@ -48,6 +49,7 @@ from common import (
     BackendError,
     Candidate,
     active_modules,
+    decline_reason,
     validate,
 )
 
@@ -135,6 +137,11 @@ class _Snapshot:
             ignore=lambda d, names: ["target"] if Path(d) == crate else [],
         )
 
+    def changed(self) -> bool:
+        """Whether the crate differs from the snapshot, ignoring ``target/`` and
+        ``Cargo.lock`` (a build alone rewrites those)."""
+        return _tree(self.crate) != _tree(self.copy)
+
     def restore(self) -> None:
         for child in self.crate.iterdir():
             if child.name == "target":
@@ -150,6 +157,28 @@ class _Snapshot:
 
     def __exit__(self, *exc: object) -> None:
         shutil.rmtree(self._dir, ignore_errors=True)
+
+
+def _tree(root: Path) -> dict[str, bytes]:
+    """Every file under ``root`` except ``target/`` and ``Cargo.lock``, by path."""
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and p.relative_to(root).parts[0] not in ("target", "Cargo.lock")
+    }
+
+
+def _present(crate: Path, name: str) -> bool:
+    """Whether the crate's source still mentions ``name`` (a function or type).
+    A name that isn't a plain identifier counts as present, so it is tried."""
+    if not re.fullmatch(r"[A-Za-z_]\w*", name):
+        return True
+    word = re.compile(rf"\b{name}\b")
+    return any(
+        word.search(p.read_text(encoding="utf-8", errors="replace"))
+        for p in crate.rglob("*.rs")
+        if "target" not in p.relative_to(crate).parts
+    )
 
 
 def _plan_rows(plan: Plan, inactive: list[Candidate]) -> list[dict[str, str]]:
@@ -204,6 +233,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     plan_rows: list[dict[str, str]] = []
     applied: list[dict[str, Any]] = []
     rejected: list[dict[str, str]] = []
+    declined: list[dict[str, str]] = []
     give_up = ""
     # Which abstraction families to look for (modular; config.abstractions,
     # default all). Narrows the identify prompt (via the backend), the kinds we
@@ -245,10 +275,26 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
         # Each candidate starts from the crate as the previous ones left it. One
         # that still doesn't build after its repairs, or crashes the backend, is
         # undone, so it can't sink the candidates already recovered.
+        # A candidate the model declines, or whose transform changes nothing, is
+        # recorded as declined, not applied. One whose target an earlier
+        # candidate removed is skipped without a call.
         for candidate in candidates:
+            where = {"kind": candidate.kind, "function": candidate.function}
+            if not _present(dst, candidate.function):
+                declined.append({**where, "reason": "moot: no longer in the crate"})
+                continue
             with _Snapshot(dst) as snap:
                 try:
-                    backend.transform_candidate(dst, candidate, manifest, config)
+                    reply = backend.transform_candidate(
+                        dst, candidate, manifest, config
+                    )
+                    why = decline_reason(reply or "")
+                    if why is not None or not snap.changed():
+                        snap.restore()  # a decline may still have left edits
+                        declined.append(
+                            {**where, "reason": why or "the transform changed nothing"}
+                        )
+                        continue
                     ok, detail = validate(dst)
                     attempts = 0
                     while not ok and attempts < max_repair:
@@ -295,7 +341,11 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
 
     if not ok or not applied:
         reason = detail or (
-            rejected[-1]["reason"] if rejected else "no candidate transformed cleanly"
+            rejected[-1]["reason"]
+            if rejected
+            else "every candidate was declined"
+            if declined
+            else "no candidate transformed cleanly"
         )
         # Either way, don't hand a broken crate downstream: drop our output dir
         # so the orchestrator forwards the (validating) input crate.
@@ -305,18 +355,26 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                 **base,
                 **backend.tail(),
                 "status": "failure",
-                "metrics": _counts(candidates, applied, rejected),
-                "metadata": {"abstractions_rejected": rejected, "plan": plan_rows},
+                "metrics": _counts(candidates, applied, rejected, declined),
+                "metadata": {
+                    "abstractions_rejected": rejected,
+                    "abstractions_declined": declined,
+                    "plan": plan_rows,
+                },
                 "error": f"abstraction recovery did not validate: {reason[:500]}",
             }
         return {
             **base,
             **backend.tail(),
             "status": "skipped",
-            "metrics": {**_counts(candidates, applied, rejected), "applied": 0},
+            "metrics": {
+                **_counts(candidates, applied, rejected, declined),
+                "applied": 0,
+            },
             "metadata": {
                 "reason": f"gave up: {reason[:500]}",
                 "abstractions_rejected": rejected,
+                "abstractions_declined": declined,
                 "plan": plan_rows,
             },
             "error": None,
@@ -329,10 +387,11 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
         **backend.tail(),
         "status": "success",
         "outputs": {"rust_project": str(dst), "rule_set": None},
-        "metrics": _counts(candidates, applied, rejected),
+        "metrics": _counts(candidates, applied, rejected, declined),
         "metadata": {
             "abstractions_applied": applied,
             "abstractions_rejected": rejected,
+            "abstractions_declined": declined,
             "plan": plan_rows,
             **backend.extra_metadata(),
         },
@@ -341,12 +400,16 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
 
 
 def _counts(
-    candidates: list[Candidate], applied: list[Any], rejected: list[Any]
+    candidates: list[Candidate],
+    applied: list[Any],
+    rejected: list[Any],
+    declined: list[Any],
 ) -> dict[str, int]:
     return {
         "candidates": len(candidates),
         "applied": len(applied),
         "rejected": len(rejected),
+        "declined": len(declined),
     }
 
 
