@@ -1,205 +1,200 @@
 # abstraction_recovery
 
-A PROCTOR pipeline stage that replaces C-idiom data structures in a
-C2Rust + CRAT translation with idiomatic Rust abstractions. It recovers a
-minimal set of hand-written C idioms — std-collection data structures and
-tagged-union `enum`s — through a pluggable backend (Claude Code, OpenCode, or
-a single-shot OpenAI/GPT loop).
+A PROCTOR pipeline stage that replaces C idioms in a C2Rust + CRAT translation
+with the Rust abstractions they stand for: hand-written data structures become
+std collections, status codes become `Result`, manual frees become `Drop`, and
+so on. The work is done by an LLM through a pluggable backend (Claude Code,
+OpenCode, or a single-shot OpenAI loop), guided by symbolic analyzers.
 
-Covered idioms → Rust target (per the design doc, §3.1 "Abstraction Recovery"):
+## What it recovers
 
-| C-idiom | family | Rust target |
-| --- | --- | --- |
-| growable/dynamic array, manual stack (LIFO) | containers | `Vec` |
-| queue, deque, ring / circular buffer | containers | `VecDeque` |
-| singly / doubly linked list | containers | `Vec` / `VecDeque` |
-| hash table / hash map | containers | `HashMap` |
-| hash set | containers | `HashSet` |
-| priority queue / binary heap | containers | `BinaryHeap` |
-| ordered / balanced-BST map (AVL, red-black, …) | containers | `BTreeMap` |
-| ordered / balanced-BST set | containers | `BTreeSet` |
-| growable char / byte buffer, string builder | containers | `Vec<u8>` |
-| internal tagged union (`kind`/`type` + payload) | enums | data-carrying `enum` |
+Five families, each in its own module under `abstractions/`:
 
-Which families to look for is **modular** (`config.abstractions`, default all),
-and the container rows are the *common* mappings, not a closed set — a structure
-that fits a different std collection is still reported, with the closest `kind`
-and the real target named in its description. Memory pools, arenas, intrusive
-and self-referential structures remain out of scope.
+| family | C idiom | `kind` | Rust target |
+| --- | --- | --- | --- |
+| containers | growable array, manual stack | `vec` | `Vec` |
+| | queue, deque, ring buffer | `vecdeque` | `VecDeque` |
+| | hash table / hash set | `hashmap` / `hashset` | `HashMap` / `HashSet` |
+| | priority queue, binary heap | `binaryheap` | `BinaryHeap` |
+| | balanced BST map / set | `btreemap` / `btreeset` | `BTreeMap` / `BTreeSet` |
+| | growable byte or char buffer | `bytebuf` | `Vec<u8>` |
+| enums | tagged union (a `kind` field plus payload) | `tagged_union` | data-carrying `enum` |
+| result | status code returned and checked | `result` | `Result` |
+| | nullable pointer returned and null-checked | `option` | `Option` |
+| raii | manual `*_free` / `*_destroy` of owned memory | `drop` | `Drop` |
+| | hand-rolled reference count | `rc` | `Rc` / `Arc` |
+| generics | copies of one type or function per element type | `generic` | a generic type or function |
 
-## What it does
+The container rows are the common mappings, not a closed set: a structure that
+fits another std collection is reported with the closest `kind` and its real
+target in the description. `config.abstractions` picks which families to look
+for (default: all).
 
-Given a translated Rust crate (crat output, carrying `proctor.toml`), the
-stage runs the steps below (the default `claude` backend is shown; `opencode`
-and `llm` follow the same identify → transform → validate → repair flow):
+Some structures are declined rather than recovered: intrusive structures (the
+links live in the caller's type), memory pools and arenas, and structures whose
+API hands out internal nodes or the raw backing buffer. A self-referential
+structure that allocates and owns its own nodes is fine.
 
-1. **Analyze** — each active family's symbolic detector scans the crate and
-   lists every place its idiom occurs, with no limit. These are hints for the
-   next step, not decisions.
-   Every prompt starts with the crate's **contract**, from `proctor.toml`. An
-   executable (`target_kind = "executable"`) promises only what it reads,
-   prints and returns, so no function signature, struct layout or node type is
-   public. A library promises exactly its `api_functions`; any other function,
-   even one CRAT marked `extern "C"`, is internal and may change its signature.
-2. **Plan** — runs `claude` (read-only) to survey the crate, with the detector
-   hints in the prompt. It judges every candidate, its own finds and every
-   hint, against the families' tests and accepts or declines each one with a
-   one-line reason. It declines a candidate only when a disqualifier clearly
-   applies, such as no faithful std match (Bloom filter, memory
-   pool/arena, intrusive structure), an API that hands out **pointers into
-   internal nodes** (`*mut Node`, `->next`) or **exposes the raw backing
-   store** (a `get_buffer`/`*_raw` accessor), or a candidate another one makes
-   moot. A recovery that breaks a test vector is dropped at the gate, but a
-   declined one is never tried, so when in doubt it accepts. Needing
-   `unsafe` at the `extern "C"` boundary, such as calling a caller-supplied C
-   comparator, is not a reason to decline. A candidate declined as moot names
-   the one that subsumes it (`subsumed_by`); if that one isn't applied, the
-   moot one is tried right after it and listed under `abstractions_revived`. The accepted candidates come back in the order to apply them:
-   structure-level recoveries (containers, `tagged_union`, `generic`) before
-   function-level ones (`result`, `option`, `drop`, `rc`), then by impact.
-   Every candidate goes forward in that order; there is no candidate cap. The
-   whole plan, declines and hints the reply left out included, is recorded as
-   `plan` in the output metadata.
-3. **Transform** — for each candidate, runs `claude` (may edit files and
-   run `cargo`) to back the structure with its target collection
-   (`Vec`/`VecDeque`/`HashMap`/…), **preserving the exact signatures and
-   `#[no_mangle]`/`extern "C"` linkage** and observable behavior. It changes
-   **only** that data structure's definition and its uses — other code is
-   left untouched even if unidiomatic or unsafe (those belong to other
-   stages, and it keeps each stage's metric delta cleanly attributable).
-   Rules that hold for every family live in `abstractions/rules.py`; each
-   family's transform template has a `@@RULES@@` slot they fill, so a new rule
-   is one `Rule` added to `RULES`. One rule covers `unsafe`. In the code a
-   recovery writes or changes, everything is safe Rust except the public API
-   functions, whose C signatures can't change: they check for null, turn
-   pointers into references once and call safe code. The `unsafe` the recovery
-   makes unnecessary is removed, and calling a C callback the caller supplied is
-   the only other `unsafe` allowed. Leftover C2Rust `unsafe` in code the
-   recovery doesn't touch is left alone.
+## The contract
+
+Every prompt starts with what the crate promises to the outside, read from
+`proctor.toml` (written by the CRAT adapter from the C project's headers):
+
+- an **executable** promises only what it reads, prints and returns, so no
+  function signature, struct layout or node type is public;
+- a **library** promises exactly its `api_functions`, the functions declared in
+  the C project's headers. Any other function, even one CRAT marked
+  `extern "C"`, is internal and may change its signature.
+
+Without this, every `extern "C"` function CRAT emitted would look public, and
+internal helpers and node types would be treated as fixed.
+
+## How it runs
+
+1. **Analyze.** Each active family's symbolic analyzer (in `tools/`) scans the
+   crate and lists every place its idiom occurs. These are hints, not
+   decisions. Containers have no analyzer; the model finds them.
+2. **Plan.** One read-only model call surveys the crate with the hints and
+   returns a plan: every candidate, the model's own and the analyzers', accepted
+   or declined with a one-line reason. It declines only when a disqualifier
+   clearly applies, since a declined candidate is never tried. Needing `unsafe`
+   to call a C callback the caller supplied is not a reason to decline.
+   Accepted candidates come in the order to apply them: structure-level
+   recoveries (containers, `tagged_union`, `generic`) first, then
+   function-level ones (`result`, `option`, `drop`, `rc`). The whole plan is
+   recorded as `plan` in the output metadata.
+3. **Transform.** Each accepted candidate is applied in plan order, starting
+   from the crate the previous ones left. The family's prompt says what to
+   recover; the rules in `abstractions/rules.py` say how every recovery must
+   behave, chiefly:
+   - **Safe inside, `unsafe` only at the API.** In the code a recovery writes or
+     changes, everything is safe Rust except the public API functions, which
+     check for null, turn pointers into references once and call safe code. The
+     `unsafe` the recovery makes unnecessary is removed; calling a C callback
+     the caller supplied is the only other `unsafe` allowed. C2Rust `unsafe` in
+     code the recovery doesn't touch is left alone.
+   - **Decline when it can't be done.** If a recovery would change the public
+     API or observable behavior, or an earlier recovery already removed its
+     target, the model changes nothing and replies `DECLINED: <reason>`.
+
    Consecutive `result` or `option` candidates in the same file (up to
-   `batch_size`) are transformed in one call, which costs less than a call
-   each and lets `?` carry errors between them; the model declines a member
-   with a `DECLINED: <function>: <reason>` line and recovers the rest.
-   Every transform prompt lets the model decline: if the recovery can't be
-   done without changing an `extern "C"` signature or the observable
-   behavior, or an earlier candidate already replaced what this one names, it
-   changes nothing and ends its reply with `DECLINED: <reason>`. A
-   declined candidate, one whose transform changed nothing, and one whose
-   function or type no longer appears in the crate (skipped without a call)
-   are listed under `abstractions_declined`, not applied. With no candidate
-   cap, a cost and a time budget bound the loop: before each candidate the
-   stage checks that one more, as costly and as slow as the worst so far,
-   still fits. When it doesn't, the rest of the plan is listed under
-   `abstractions_not_attempted` with the `budget_stop` reason. After each
-   applied candidate, the crate (without `target/`) is saved under
-   `<artifacts_dir>/checkpoints/NN-<kind>-<function>/` and listed in
-   `metadata.checkpoints`, so the pipeline's gate can verify each step and
-   keep the longest run of steps that doesn't regress. The last checkpoint
-   is the stage's output.
-4. **Validate + repair** — `cargo build`; on failure, feed the compiler
-   errors back to `claude` and retry, up to `max_repair_iterations`.
-   Candidates are applied one at a time, each starting from the crate the
-   previous ones left. A candidate that still doesn't build after its repairs,
-   or that crashes the backend, is undone (the whole crate, since an agentic
-   backend may edit several files) and listed under `abstractions_rejected`.
-   The candidates already recovered are kept.
-5. **Refine (optional)** — with `quality_gate = true`, a candidate that builds
-   is checked by `quality.py`, and problems are sent back to the backend as a
-   critique, up to `max_quality_iterations` times. It looks for a broken C
-   API, a "facade" (a std collection adopted while
-   the raw-pointer fields or `malloc`/`free` it replaces are still there), and
-   added C allocation. It uses `diff_metrics` and `measure_unsafety` from the
-   parent repo's `tools/` and `facade_signals` from this repo's `tools/`. A
-   refine that breaks the build is undone. This is feedback only: proctor
-   measures every stage's result itself, so the stage does not report a
-   quality score.
-6. **Fail-open** — if nothing is found, or nothing validates, the stage
-   reports `skipped` (default) and the orchestrator forwards the input
-   crate unchanged, so recovery can never sink a run. `on_give_up =
-   "fail"` instead reports a failure (for measuring success rate).
+   `batch_size`) go in one call, which is cheaper and lets `?` carry errors
+   between them; the model can decline single functions in the batch.
+4. **Build and repair.** `cargo build`; on failure the compiler errors go back
+   to the model, up to `max_repair_iterations` times. A candidate that still
+   doesn't build, or that crashes the backend, is undone and listed under
+   `abstractions_rejected`; the candidates already recovered are kept.
+5. **Refine (optional).** With `quality_gate = true`, a candidate that builds is
+   checked by `quality.py` for a broken C API, a "facade" (a std collection
+   adopted while the raw pointers or `malloc`/`free` it replaces are still
+   there) and added C allocation. Problems go back to the model as a critique,
+   up to `max_quality_iterations` times. A refine that breaks the build is
+   undone.
+6. **Checkpoint.** After each applied step the crate (without `target/`) is
+   saved to `<artifacts_dir>/checkpoints/NN-<kind>-<function>/`, so the
+   pipeline's gate can verify each step and keep the longest run that doesn't
+   regress. The last checkpoint is the stage's output.
 
-The stage never sees the test vectors: its only internal check is
-`cargo build`. Authoritative correctness is judged independently by the
-pipeline's per-stage vector verification.
+Around this loop:
 
-## Contract
+- **Nothing is skipped silently.** A candidate the model declines, whose
+  transform changes nothing, or whose target an earlier step removed is listed
+  under `abstractions_declined` with the reason.
+- **A failed recovery doesn't lose what it covered.** When the plan declines a
+  candidate because another recovery will cover it, it names that recovery in
+  `subsumed_by`. If that recovery is then declined or rejected, the covered
+  candidate is tried right after it and listed under `abstractions_revived`.
+- **Cost and time are bounded.** Before each step the stage checks that one
+  more step, as costly and as slow as the worst so far, still fits `max_usd`
+  and `time_budget_s`. When it doesn't, the rest of the plan is listed under
+  `abstractions_not_attempted` with the `budget_stop` reason.
+- **Fail-open.** If nothing is applied or the result doesn't build, the stage
+  reports `skipped` and the orchestrator forwards the input crate unchanged.
+  `on_give_up = "fail"` reports a failure instead.
+
+The stage never sees the test vectors; its only check is `cargo build`. The
+pipeline verifies each stage's output against the vectors on its own.
+
+## Inputs, outputs and config
 
 Invoked as `python3 main.py --input <envelope.json> --output <out.json>`.
 
 | input | requirement |
 |---|---|
-| `rust_project` | required (crat output with `proctor.toml`) |
-| `c_project` | optional (original C, prompt reference) |
-| `test_package` | optional |
+| `rust_project` | required: CRAT output with `proctor.toml` |
+| `c_project` | optional; not read at present |
+| `test_package` | optional; not read (vectors run at pipeline level) |
 
-Produces `rust_project`. Self-reports `models`, `usage`, and `prompts`, the
-counts `candidates` / `applied` / `rejected` / `declined`, the `plan` (every
-candidate with its `source`, `decision` and `reason`), and which candidates
-were `abstractions_applied`, `abstractions_rejected`,
-`abstractions_declined` (with the reason) and `abstractions_revived`. With
-`quality_gate`, each applied candidate also lists its `refine_log`: the critique
-behind every refine and whether it was kept or undone.
-
-### Config
+Produces `rust_project`. Alongside `models`, `usage` and `prompts`, it reports
+the counts `candidates`, `applied`, `rejected` and `declined`, and in
+`metadata`: `plan` (every candidate with its `source`, `decision` and
+`reason`), `abstractions_applied`, `abstractions_rejected`,
+`abstractions_declined`, `abstractions_revived`, `checkpoints`, and, when the
+budget stopped the loop, `abstractions_not_attempted` and `budget_stop`. With
+`quality_gate`, each applied candidate also has a `refine_log`.
 
 | key | default | meaning |
 |---|---|---|
-| `backend` | `"claude"` | identify/transform/repair engine: `claude` \| `opencode` \| `llm` |
-| `abstractions` | all | families to look for: subset of `containers`, `enums`, `result`, `raii`, `generics` |
-| `symbolic` | `true` | run the families' symbolic detectors (per family: `symbolic_<family>`) |
-| `max_repair_iterations` | `3` | repair attempts per candidate |
+| `backend` | `"claude"` | `claude` \| `opencode` \| `llm` |
+| `model` | `openai/gpt-5.6` | opencode's model (`provider/model`; a bare name gets `openai/`) |
+| `llm_model` | `OPENAI_MODEL` env, else `gpt-4o` | the `llm` backend's model |
+| `abstractions` | all | families to look for: any of `containers`, `enums`, `result`, `raii`, `generics` |
+| `symbolic` | `true` | run the analyzers (per family: `symbolic_<family>`) |
+| `batch_size` | `8` | most same-file `result`/`option` candidates in one call |
+| `max_repair_iterations` | `3` | repair attempts per step |
+| `quality_gate` | `false` | refine a step that builds, with a critique from `quality.py` |
+| `max_quality_iterations` | `2` | refine attempts per step |
+| `residual_threshold` | unset | also refine while the touched files' `unsafe` score is above this |
+| `max_usd` | `framework.budget.max_usd` | cost budget for the stage |
+| `time_budget_s` | stage timeout − 300 s | time budget, leaving room for the final build |
 | `identify_timeout_s` | `300` | seconds the plan call may take; a slower model needs more |
 | `transform_timeout_s` | `900` (`llm`: `600`) | seconds one transform or repair call may take |
-| `batch_size` | `8` | most same-file `result`/`option` candidates in one transform call |
-| `quality_gate` | `false` | refine a candidate that builds with a critique from `quality.py` |
-| `max_quality_iterations` | `2` | refine attempts per candidate |
-| `residual_threshold` | unset | also refine while the touched files' `unsafe` score is above this |
-| `max_usd` | `framework.budget.max_usd` | stop before a candidate that, costing as much as the costliest so far, would pass this |
-| `time_budget_s` | stage timeout − 300 s | the same limit on time, leaving room for the final build |
-| `on_give_up` | `"skip"` | `skip` = fail-open (forward input) \| `fail` |
+| `on_give_up` | `"skip"` | `skip` forwards the input crate; `fail` reports a failure |
 
-## Implementation
+## Backends
 
-`main.py` owns only the backend-independent orchestration (fail-open, the
-copy → transform → validate → repair loop, the output envelope) and dispatches
-to a **backend** chosen by `config.backend`:
+`main.py` holds the backend-independent loop and dispatches on `config.backend`:
 
-- **`claude`** (default) — `claude_abstraction_recovery.py`, the Claude Code
-  agentic CLI. The agent edits files and runs cargo itself.
-- **`opencode`** — `opencode_abstraction_recovery.py`, an agentic **OpenAI/GPT**
-  CLI (OpenCode). Same agentic contract as `claude` (the agent edits files and
-  runs cargo), but on an OpenAI model, so it needs only `OPENAI_API_KEY`.
-- **`llm`** — `llm_abstraction_recovery.py`, a single-prompt **OpenAI/GPT**
-  loop: identify in one call, transform/repair as file-scoped single-shot
-  calls driven by the shared cargo-build loop. Self-contained (stdlib
-  `urllib`, no SDK). Because the model only sees the one file you hand it, it
-  can't wander into tests, exhaust a turn budget, or edit unrelated files.
-  Config: `llm_model` (or `OPENAI_MODEL` env, default `gpt-4o`),
-  `llm_temperature` (optional), `llm_seed` (optional, best-effort
-  reproducibility). Note: reasoning models such as `gpt-5.6` pin
-  `temperature=1` and don't honor `seed` deterministically — rely on the
-  pipeline gate, not the prompt, to keep borderline recoveries safe.
+- **`claude`**: `claude_abstraction_recovery.py`, the Claude Code CLI. The agent
+  edits files and runs `cargo` itself. Needs `claude` on `PATH` and
+  `ANTHROPIC_API_KEY`.
+- **`opencode`**: `opencode_abstraction_recovery.py`, the OpenCode CLI, with the
+  same agentic contract on any model OpenCode supports. Needs `opencode` on
+  `PATH`, plus the provider's key (`OPENAI_API_KEY` for `openai/…`; OpenCode's
+  free `opencode/…` models need none). A provider error (no credits, quota used
+  up) is reported as soon as OpenCode gives up, instead of waiting out the
+  timeout.
+- **`llm`**: `llm_abstraction_recovery.py`, single-shot OpenAI calls over plain
+  `urllib`: the plan in one call, then one file in and one file out per
+  transform. Needs `OPENAI_API_KEY`. It can't do whole-crate migrations
+  (`tagged_union`, `drop`/`rc`, `generic`), so it declines those families.
+  Reasoning models such as `gpt-5.6` fix `temperature=1` and don't honor `seed`
+  deterministically.
 
-Agentic-only families (a whole-crate type migration, e.g. tagged-union →
-`enum`) are declined by the single-shot `llm` backend; use `claude`/`opencode`
-for those.
+## Code layout
 
-Shared, backend-independent pieces live in `common.py` — the candidate model,
-the modular family registry (`abstractions/`) that assembles the kind→target
-map and identify prompt, and `cargo build` validation — with the common
-`{models, usage, prompts}` self-reporting extracted into `telemetry.py`.
-
-## Requirements
-
-- The `claude` backend needs `claude` (Claude Code CLI) on `PATH` and
-  `ANTHROPIC_API_KEY`. The `opencode` backend needs the `opencode` CLI on
-  `PATH` and `OPENAI_API_KEY`. The `llm` backend needs `OPENAI_API_KEY`.
+- `main.py`: the loop, budget, checkpoints and output envelope.
+- `common.py`: prompt assembly (contract, hints, family templates), plan
+  parsing, `cargo build` validation, the analyzer runners.
+- `abstractions/`: one module per family (its identify-prompt slice, kinds and
+  transform templates), `base.py` (the shared identify skeleton and data
+  types), and `rules.py` (the rules every transform carries; each family
+  template has a `@@RULES@@` slot for them, so a new rule is one `Rule` in
+  `RULES`).
+- `quality.py`: the refine critique, using `diff_metrics` and
+  `measure_unsafety` from the parent repo's `tools/` and `facade_signals` from
+  this repo's `tools/`.
+- `tools/`: the symbolic analyzers (`tagged_union_finder` and `void_ptr_finder`
+  for enums, `detect_result_sentinels`, `detect_free_sites`,
+  `detect_clone_families`), `facade_signals`, and their shared
+  `analyzer_common`.
+- `telemetry.py`: the shared `models` / `usage` / `prompts` reporting.
 
 ## Sandbox
 
-`claude` runs headless with **scoped** `--allowedTools`, not blanket
-skip-permissions: the survey pass is read-only (`Read`/`Grep`/`Glob`);
-transform/repair may `Edit`/`Write` files in the crate and run
-`Bash(cargo *)` — nothing else. File tools are confined to the crate
-directory, and any tool outside the list is auto-denied, so the stage
-cannot run arbitrary shell or reach the network.
+- `claude` runs with scoped `--allowedTools`: the plan call may only read
+  (`Read`, `Grep`, `Glob`); transform and repair may also `Edit`/`Write` files in
+  the crate and run `Bash(cargo *)`. Anything else is denied, so the stage
+  can't run arbitrary commands or reach the network.
+- `opencode` runs with an `opencode.json` in the crate that allows its tools
+  inside the crate and `/tmp` and denies every other directory.
