@@ -71,7 +71,7 @@ Rules:
 - Preserve the EXACT public API: every `extern "C"` / `#[no_mangle]`
   function keeps its signature and linkage. Callers must not notice.
 - Preserve observable behavior: the same results, ordering, and side
-  effects the test vectors check.
+  effects.
 - Back the structure with `{target}` and express its operations through
   that collection's API; remove the now-dead hand-rolled allocation /
   linking / hashing / balancing code it subsumes.

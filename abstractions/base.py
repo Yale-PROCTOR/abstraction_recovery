@@ -138,14 +138,13 @@ DECLINE it if any clearly fails:
      behavior is something no std collection provides.
 
 Do NOT decline merely because a field exposes a pointer/capacity you can sync,
-because you are unsure whether the layout is tested, because the recovery will
-need `unsafe` at the `extern "C"` boundary (calling a caller-supplied C
-callback, reading a pointer the caller passed in), or because the code is
-unsafe C-idiom. If no disqualifier clearly applies, ACCEPT it: a recovery that
-breaks a test vector is dropped, but a declined one is never tried. List EACH distinct
-recoverable structure you find (by kind / by type); do NOT collapse to a single
-pick when several qualify. Every accepted candidate is transformed, and test
-vectors check each one.
+because you are unsure whether a caller depends on the layout, because the
+recovery will need `unsafe` at the `extern "C"` boundary (calling a
+caller-supplied C callback, reading a pointer the caller passed in), or because
+the code is unsafe C-idiom. If no disqualifier clearly applies, ACCEPT it: a
+declined candidate is never tried. List EACH distinct recoverable structure you
+find (by kind / by type); do NOT collapse to a single pick when several qualify.
+Every accepted candidate is transformed.
 
 Put the accepted candidates in the ORDER TO APPLY them. Each is applied to the
 crate as the earlier ones left it, so:

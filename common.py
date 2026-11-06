@@ -63,7 +63,7 @@ ALL_KINDS: frozenset[str] = base.active_kinds(list(REGISTRY))
 #: bump when any family's prompt wording changes. v10 and earlier were a single
 #: monolithic prompt; v11 is the same content assembled from the modular registry;
 #: v12 takes the analyzer candidates as hints and returns an ordered plan.
-IDENTIFY_VERSION = 14
+IDENTIFY_VERSION = 15
 
 #: default (all-families) identify prompt with no analyzer hints. Config-scoped
 #: assembly is ``identify_prompt()``.
@@ -95,8 +95,8 @@ def contract(manifest: dict[str, Any] | None) -> str:
 
 
 _CONTRACT_EXECUTABLE = """\
-CONTRACT. This crate is a PROGRAM: tests run it and check only what it reads,
-prints and returns. No function is called from outside the crate, so no
+CONTRACT. This crate is a PROGRAM: its only contract is what it reads, prints
+and returns. No function is called from outside the crate, so no
 `extern "C"` / `#[no_mangle]` signature, struct layout or node representation is
 public. Wherever the rules below say the public API or the `extern "C"` boundary,
 read: the program's observable behavior. Every caller is in this crate and may be
@@ -171,8 +171,7 @@ _DECLINE_AGENTIC = (
     + """\
 - Decline only if the recovery can't be done without changing an `extern "C"`
   signature or the observable behavior, or an earlier recovery already replaced
-  or removed what `{function}` names. A partial recovery beats none, and the test
-  vectors check it. To decline, change NOTHING and end your reply with one line:
+  or removed what `{function}` names. A partial recovery beats none. To decline, change NOTHING and end your reply with one line:
   `DECLINED: <one-line reason>`.
 """
 )
