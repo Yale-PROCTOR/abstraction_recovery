@@ -24,6 +24,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -81,16 +82,67 @@ def _model(config: dict[str, Any]) -> str:
     return m if "/" in m else f"openai/{m}"
 
 
-#: the provider's error text in OpenCode's output, e.g. an API error body
-_API_MESSAGE = re.compile(r'"message":\s*"((?:[^"\\]|\\.){1,500})"')
+#: the provider's error text in OpenCode's output: an API error body's
+#: "message", or a log line's error.error="..."
+_API_MESSAGE = re.compile(
+    r'"message":\s*"((?:[^"\\]|\\.){1,500})"|error\.error="(?:\w+: )?((?:[^"\\]|\\.){1,500})"'
+)
+
+#: logged when OpenCode has given up on the provider. It then hangs instead of
+#: exiting, so the call is stopped as soon as this appears.
+_GAVE_UP = "AI_RetryError"
 
 
 def _api_error(err: str) -> str:
     """The part of a failed run's output that says why: the provider's error
     messages when there are any (they sit before a long dump of response
     headers), else the output's tail."""
-    found = list(dict.fromkeys(_API_MESSAGE.findall(err)))
+    found = [a or b for a, b in _API_MESSAGE.findall(err)]
+    found = [m.removeprefix("Failed after 3 attempts. Last error: ") for m in found]
+    found = list(dict.fromkeys(found))
     return "; ".join(found) if found else err[-1000:]
+
+
+def _exec(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+    """Run ``cmd``, stopping it early if its log says OpenCode gave up on the
+    provider (``_GAVE_UP``); raises ``subprocess.TimeoutExpired`` after
+    ``timeout`` seconds."""
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    out: list[str] = []
+    err: list[str] = []
+    gave_up = threading.Event()
+
+    def read_err() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            err.append(line)
+            if _GAVE_UP in line:
+                gave_up.set()
+
+    def read_out() -> None:
+        assert proc.stdout is not None
+        out.extend(proc.stdout)
+
+    readers = [threading.Thread(target=f, daemon=True) for f in (read_err, read_out)]
+    for t in readers:
+        t.start()
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None and not gave_up.is_set():
+        if time.monotonic() > deadline:
+            proc.kill()
+            proc.wait()
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        time.sleep(0.5)
+    if proc.poll() is None:
+        proc.kill()
+    code = proc.wait()
+    for t in readers:
+        t.join(timeout=5)
+    if gave_up.is_set():
+        code = code or 1
+    return subprocess.CompletedProcess(cmd, code, "".join(out), "".join(err))
 
 
 def _run_opencode(
@@ -116,14 +168,13 @@ def _run_opencode(
         model,
         "--format",
         "json",
+        "--print-logs",
         "--dir",
         str(cwd.resolve()),
     ]
     for attempt in range(_DB_RACE_RETRIES + 1):
         try:
-            proc = subprocess.run(
-                cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout
-            )
+            proc = _exec(cmd, cwd, timeout)
         except FileNotFoundError as exc:
             raise OpencodeError("opencode CLI not found on PATH") from exc
         except subprocess.TimeoutExpired as exc:

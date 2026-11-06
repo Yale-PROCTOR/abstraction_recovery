@@ -6,10 +6,15 @@ Covered:
 - any other failure is reported at once, without a retry, with the provider's
   error message when the output has one.
 
-NOT covered (by design): the real CLI; `subprocess.run` and `time.sleep` are
-stubbed."""
+- a run whose log says OpenCode gave up on the provider is stopped at once
+  instead of waiting out the timeout.
+
+NOT covered (by design): the real CLI; `_exec` and `time.sleep` are stubbed,
+except in the test of `_exec` itself, which runs a stand-in script."""
 
 import subprocess
+import sys
+import time
 
 import pytest
 
@@ -21,12 +26,12 @@ _OK = '{"type":"text","part":{"type":"text","text":"done"}}\n'
 def _stub(monkeypatch, results):
     calls = []
 
-    def run(cmd, **kw):
+    def run(cmd, cwd, timeout):
         calls.append(cmd)
         code, out, err = results[min(len(calls), len(results)) - 1]
         return subprocess.CompletedProcess(cmd, code, stdout=out, stderr=err)
 
-    monkeypatch.setattr(oc.subprocess, "run", run)
+    monkeypatch.setattr(oc, "_exec", run)
     monkeypatch.setattr(oc.time, "sleep", lambda s: None)
     return calls
 
@@ -56,3 +61,17 @@ def test_api_error_message_is_reported_not_the_header_dump(tmp_path, monkeypatch
     with pytest.raises(oc.OpencodeError) as exc:
         oc._run_opencode("p", tmp_path, model="openai/gpt-5.6", timeout=10)
     assert str(exc.value) == "opencode exited 1: You have no credits remaining."
+
+
+def test_a_run_that_gave_up_on_the_provider_is_stopped_early(tmp_path):
+    hang = (
+        "import sys, time;"
+        " print('ERROR error.error=\"AI_RetryError: Failed after 3 attempts.'"
+        " ' Last error: Free usage limit reached.\"', file=sys.stderr, flush=True);"
+        " time.sleep(60)"
+    )
+    start = time.monotonic()
+    proc = oc._exec([sys.executable, "-c", hang], tmp_path, timeout=30)
+    assert time.monotonic() - start < 10
+    assert proc.returncode != 0
+    assert oc._api_error(proc.stderr) == "Free usage limit reached."
