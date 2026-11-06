@@ -22,7 +22,9 @@ Model id is OpenCode's ``provider/model`` form; ``config.model`` (or
 from __future__ import annotations
 
 import json
+import re
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,7 @@ from common import (
     Candidate,
     Plan,
     agentic_transform_prompt,
+    call_timeout,
     identify_prompt,
     plan_from_json,
 )
@@ -79,6 +82,69 @@ def _model(config: dict[str, Any]) -> str:
     return m if "/" in m else f"openai/{m}"
 
 
+#: the provider's error text in OpenCode's output: an API error body's
+#: "message", or a log line's error.error="..."
+_API_MESSAGE = re.compile(
+    r'"message":\s*"((?:[^"\\]|\\.){1,500})"|error\.error="(?:\w+: )?((?:[^"\\]|\\.){1,500})"'
+)
+
+#: logged when OpenCode has given up on the provider. It then hangs instead of
+#: exiting, so the call is stopped as soon as this appears.
+_GAVE_UP = "AI_RetryError"
+
+
+def _api_error(err: str) -> str:
+    """The part of a failed run's output that says why: the provider's error
+    messages when there are any (they sit before a long dump of response
+    headers), else the output's tail."""
+    found = [a or b for a, b in _API_MESSAGE.findall(err)]
+    found = [m.removeprefix("Failed after 3 attempts. Last error: ") for m in found]
+    found = list(dict.fromkeys(found))
+    return "; ".join(found) if found else err[-1000:]
+
+
+def _exec(cmd: list[str], cwd: Path, timeout: int) -> subprocess.CompletedProcess[str]:
+    """Run ``cmd``, stopping it early if its log says OpenCode gave up on the
+    provider (``_GAVE_UP``); raises ``subprocess.TimeoutExpired`` after
+    ``timeout`` seconds."""
+    proc = subprocess.Popen(
+        cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+    out: list[str] = []
+    err: list[str] = []
+    gave_up = threading.Event()
+
+    def read_err() -> None:
+        assert proc.stderr is not None
+        for line in proc.stderr:
+            err.append(line)
+            if _GAVE_UP in line:
+                gave_up.set()
+
+    def read_out() -> None:
+        assert proc.stdout is not None
+        out.extend(proc.stdout)
+
+    readers = [threading.Thread(target=f, daemon=True) for f in (read_err, read_out)]
+    for t in readers:
+        t.start()
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None and not gave_up.is_set():
+        if time.monotonic() > deadline:
+            proc.kill()
+            proc.wait()
+            raise subprocess.TimeoutExpired(cmd, timeout)
+        time.sleep(0.5)
+    if proc.poll() is None:
+        proc.kill()
+    code = proc.wait()
+    for t in readers:
+        t.join(timeout=5)
+    if gave_up.is_set():
+        code = code or 1
+    return subprocess.CompletedProcess(cmd, code, "".join(out), "".join(err))
+
+
 def _run_opencode(
     prompt: str,
     cwd: Path,
@@ -102,14 +168,13 @@ def _run_opencode(
         model,
         "--format",
         "json",
+        "--print-logs",
         "--dir",
         str(cwd.resolve()),
     ]
     for attempt in range(_DB_RACE_RETRIES + 1):
         try:
-            proc = subprocess.run(
-                cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout
-            )
+            proc = _exec(cmd, cwd, timeout)
         except FileNotFoundError as exc:
             raise OpencodeError("opencode CLI not found on PATH") from exc
         except subprocess.TimeoutExpired as exc:
@@ -120,9 +185,8 @@ def _run_opencode(
         if attempt < _DB_RACE_RETRIES:
             time.sleep(5 * (attempt + 1))
     if proc.returncode != 0:
-        raise OpencodeError(
-            f"opencode exited {proc.returncode}: {(proc.stderr or proc.stdout)[-1000:]}"
-        )
+        err = proc.stderr or proc.stdout or ""
+        raise OpencodeError(f"opencode exited {proc.returncode}: {_api_error(err)}")
 
     texts: list[str] = []
     for line in (proc.stdout or "").splitlines():
@@ -149,7 +213,7 @@ def _run_opencode(
 _TELEMETRY = Telemetry(
     provider="openai",
     default_model="opencode",
-    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 5, "repair": 2},
+    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 10, "repair": 2},
     extra_usage=("cached_write_tokens", "reasoning_tokens"),
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
@@ -193,8 +257,9 @@ def identify_candidates(
     hints: list[Candidate],
 ) -> Plan:
     model = _model(config)
-    prompt = identify_prompt(config, hints)
-    text = _run_opencode(prompt, project, model=model, timeout=300)
+    prompt = identify_prompt(config, hints, manifest)
+    timeout = call_timeout(config, "identify", 300)
+    text = _run_opencode(prompt, project, model=model, timeout=timeout)
     _account("identify", model)
     return plan_from_json(text, hints)
 
@@ -206,8 +271,9 @@ def transform_candidate(
     config: dict[str, Any],
 ) -> str:
     model = _model(config)
-    prompt = agentic_transform_prompt(candidate)
-    text = _run_opencode(prompt, project, model=model, timeout=900)
+    prompt = agentic_transform_prompt(candidate, manifest)
+    timeout = call_timeout(config, "transform", 900)
+    text = _run_opencode(prompt, project, model=model, timeout=timeout)
     _account("transform", model)
     return text
 
@@ -219,5 +285,7 @@ def repair_candidate(
     prompt = _REPAIR_PROMPT.format(
         function=candidate.function, file=candidate.file, errors=errors[-3000:]
     )
-    _run_opencode(prompt, project, model=model, timeout=900)
+    _run_opencode(
+        prompt, project, model=model, timeout=call_timeout(config, "repair", 900)
+    )
     _account("repair", model)

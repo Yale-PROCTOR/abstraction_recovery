@@ -22,7 +22,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from abstractions import base, containers, enums, generics, raii, result
+from abstractions import base, containers, enums, generics, raii, result, rules
 from abstractions.base import Abstraction, Candidate, Plan
 from abstractions.base import BackendError as BackendError  # re-export for callers
 
@@ -63,7 +63,7 @@ ALL_KINDS: frozenset[str] = base.active_kinds(list(REGISTRY))
 #: bump when any family's prompt wording changes. v10 and earlier were a single
 #: monolithic prompt; v11 is the same content assembled from the modular registry;
 #: v12 takes the analyzer candidates as hints and returns an ordered plan.
-IDENTIFY_VERSION = 12
+IDENTIFY_VERSION = 15
 
 #: default (all-families) identify prompt with no analyzer hints. Config-scoped
 #: assembly is ``identify_prompt()``.
@@ -79,12 +79,54 @@ array, accepted or declined, with its file, function and kind exactly as given.
 """
 
 
-def identify_prompt(config: dict[str, Any], hints: list[Candidate]) -> str:
-    """The identify prompt for this run: assembled from the active families, with
-    the analyzer candidates listed as ``hints``. Backends call this instead of
-    using ``IDENTIFY_PROMPT`` directly, so ``config.abstractions`` narrows what the
-    model is asked to look for."""
-    template = base.build_identify_template(active_modules(config)).format()
+def contract(manifest: dict[str, Any] | None) -> str:
+    """What the crate promises to the outside, from its ``proctor.toml``: an
+    executable promises only its observable behavior, and a library only its
+    ``api_functions``. Without this, every ``extern "C"`` function CRAT emitted
+    looks like public API, and in-crate helpers and node types are treated as
+    pinned. Empty when the manifest doesn't say."""
+    kind = (manifest or {}).get("target_kind")
+    if kind == "executable":
+        return _CONTRACT_EXECUTABLE
+    api = (manifest or {}).get("api_functions")
+    if kind == "library" and api:
+        return _CONTRACT_LIBRARY.format(api=", ".join(f"`{f}`" for f in api))
+    return ""
+
+
+_CONTRACT_EXECUTABLE = """\
+CONTRACT. This crate is a PROGRAM: its only contract is what it reads, prints
+and returns. No function is called from outside the crate, so no
+`extern "C"` / `#[no_mangle]` signature, struct layout or node representation is
+public. Wherever the rules below say the public API or the `extern "C"` boundary,
+read: the program's observable behavior. Every caller is in this crate and may be
+rewritten.
+
+"""
+
+_CONTRACT_LIBRARY = """\
+CONTRACT. This crate is a LIBRARY. Its public API is exactly these functions:
+{api}. They keep their signatures, linkage and observable results. Wherever the
+rules below say the public API or the `extern "C"` boundary, they mean these
+functions only. Any other function is internal: its callers are all in this crate,
+so it may change its signature (for example, to return a `Result`).
+
+"""
+
+
+def identify_prompt(
+    config: dict[str, Any],
+    hints: list[Candidate],
+    manifest: dict[str, Any] | None = None,
+) -> str:
+    """The identify prompt for this run: the crate's contract, then the active
+    families, with the analyzer candidates listed as ``hints``. Backends call this
+    instead of using ``IDENTIFY_PROMPT`` directly, so ``config.abstractions``
+    narrows what the model is asked to look for."""
+    template = (
+        contract(manifest)
+        + base.build_identify_template(active_modules(config)).format()
+    )
     block = ""
     if hints:
         rows = "".join(
@@ -115,18 +157,6 @@ def _target_for(candidate: Candidate) -> str:
     return _module_for(candidate).kind_target[candidate.kind]
 
 
-#: appended to every family's transform prompt: the way out when a candidate
-#: doesn't fit. ``decline_reason`` reads the line back from the reply.
-_DECLINE_AGENTIC = """\
-- If, on reading the code, this recovery would not be clean or safe, or an
-  earlier recovery already replaced or removed what `{function}` names, change
-  NOTHING and end your reply with one line: `DECLINED: <one-line reason>`.
-"""
-_DECLINE_SINGLE = """
-Exception: if, on reading the code, this recovery would not be clean or safe,
-or an earlier recovery already replaced or removed what `{function}` names,
-reply with ONLY one line instead of the file: `DECLINED: <one-line reason>`.
-"""
 _DECLINED = re.compile(r"^[\s`*]*DECLINED:\s*(.*?)[\s`*]*$", re.MULTILINE)
 
 
@@ -137,22 +167,65 @@ def decline_reason(reply: str) -> str | None:
     return (found[-1] or "declined") if found else None
 
 
-def agentic_transform_prompt(candidate: Candidate) -> str:
-    """The agentic (claude/opencode) transform prompt for a candidate, from the
-    family that owns its kind, with the shared decline rule."""
+def declined_members(reply: str, names: list[str]) -> dict[str, str]:
+    """For a batch transform, the members the reply declined one by one, from
+    its ``DECLINED: <function>: <reason>`` lines, by function name."""
+    out: dict[str, str] = {}
+    for line in _DECLINED.findall(reply):
+        name, _, why = line.partition(":")
+        if name.strip(" `") in names:
+            out[name.strip(" `")] = why.strip() or "declined"
+    return out
+
+
+#: function-level kinds: consecutive accepted candidates of one of these kinds
+#: in the same file are transformed in one call, which costs less than one call
+#: each and lets ``?`` carry errors between them.
+BATCHED_KINDS = frozenset({"result", "option"})
+
+
+def batch_candidate(members: list[Candidate]) -> Candidate:
+    """One candidate standing for ``members`` (same kind and file) in a single
+    transform call: its ``function`` lists theirs, comma-separated."""
+    if len(members) == 1:
+        return members[0]
+    return replace(
+        members[0],
+        function=", ".join(m.function for m in members),
+        description="; ".join(m.description for m in members if m.description),
+    )
+
+
+def _is_batch(candidate: Candidate) -> bool:
+    return ", " in candidate.function
+
+
+def agentic_transform_prompt(
+    candidate: Candidate, manifest: dict[str, Any] | None = None
+) -> str:
+    """The agentic (claude/opencode) transform prompt for a candidate: the
+    crate's contract, then the prompt of the family that owns its kind, with the
+    shared rules (``abstractions.rules``) in its ``@@RULES@@`` slot."""
     mod = _module_for(candidate)
-    return (mod.transform_agentic + _DECLINE_AGENTIC).format(
+    template = rules.fill(
+        mod.transform_agentic, single=False, batch=_is_batch(candidate)
+    )
+    return contract(manifest) + template.format(
         function=candidate.function, file=candidate.file, target=_target_for(candidate)
     )
 
 
-def single_transform_prompt(candidate: Candidate, content: str) -> str | None:
-    """The single-shot (llm) transform prompt for a candidate, or None if the
-    owning family is agentic-only (a whole-crate migration, e.g. tagged_union)."""
+def single_transform_prompt(
+    candidate: Candidate, content: str, manifest: dict[str, Any] | None = None
+) -> str | None:
+    """The single-shot (llm) transform prompt for a candidate, with the shared
+    rules in its ``@@RULES@@`` slot, or None if the owning family is agentic-only
+    (a whole-crate migration, e.g. tagged_union)."""
     mod = _module_for(candidate)
     if mod.transform_single is None:
         return None
-    return (mod.transform_single + _DECLINE_SINGLE).format(
+    template = rules.fill(mod.transform_single, single=True, batch=_is_batch(candidate))
+    return contract(manifest) + template.format(
         function=candidate.function,
         file=candidate.file,
         target=_target_for(candidate),
@@ -207,6 +280,7 @@ def _candidate(item: dict[str, Any]) -> Candidate | None:
         function=str(item["function"]),
         description=str(item.get("description", "")),
         reason=str(item.get("reason", "")),
+        subsumed_by=str(item.get("subsumed_by") or ""),
     )
 
 
@@ -243,6 +317,14 @@ def plan_from_json(text: str, hints: list[Candidate]) -> Plan:
             )
     plan.unaddressed = [h for h in hints if (h.file, h.function) not in named]
     return plan
+
+
+def call_timeout(config: dict[str, Any], step: str, default: int) -> int:
+    """Seconds one backend call for ``step`` may take: ``identify_timeout_s`` for
+    the plan call, ``transform_timeout_s`` for transform and repair calls, else
+    the backend's ``default``. A slower model needs more than the defaults."""
+    key = "identify_timeout_s" if step == "identify" else "transform_timeout_s"
+    return int(config.get(key) or default)
 
 
 def validate(project: Path) -> tuple[bool, str]:

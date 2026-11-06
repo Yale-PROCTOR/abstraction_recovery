@@ -439,7 +439,7 @@ def test_analyzer_hints_reach_identify_and_plan_order_is_transform_order(
 
 def test_every_accepted_candidate_runs_in_plan_order(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
-    cands = [main.Candidate("result", "a.rs", f"f{i}", "") for i in range(6)]
+    cands = [main.Candidate("drop", "a.rs", f"f{i}", "") for i in range(6)]
     monkeypatch.setattr(claude, "identify_candidates", _plan(*cands))
     done = []
     monkeypatch.setattr(claude, "transform_candidate", _recorder(done))
@@ -544,7 +544,7 @@ def test_present_matches_whole_identifiers_outside_target(tmp_path):
 
 def test_cost_budget_stops_before_a_candidate_that_would_not_fit(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
-    cands = [main.Candidate("result", "a.rs", f"f{i}", "") for i in range(4)]
+    cands = [main.Candidate("drop", "a.rs", f"f{i}", "") for i in range(4)]
     monkeypatch.setattr(claude, "identify_candidates", _plan(*cands))
     spent = {"usd": 0.0}
     monkeypatch.setattr(claude, "tail", lambda: {"usage": {"cost_usd": spent["usd"]}})
@@ -630,3 +630,109 @@ def test_no_artifacts_dir_means_no_checkpoints(tmp_path, monkeypatch):
     _stub_ok_transform(monkeypatch)
     out = main.run_stage(_envelope(src, dst))
     assert out["metadata"]["checkpoints"] == []
+
+
+# --- batching and revival -----------------------------------------------------
+
+
+def test_same_file_result_candidates_share_one_transform(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    r = [main.Candidate("result", "a.rs", f"f{i}", "") for i in range(3)]
+    other = main.Candidate("result", "b.rs", "g", "")
+    monkeypatch.setattr(claude, "identify_candidates", _plan(*r, other, r[0]))
+    done: list[str] = []
+    monkeypatch.setattr(claude, "transform_candidate", _recorder(done))
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    out = main.run_stage(_envelope(src, dst, {"batch_size": 2}))
+    # a batch of two, the rest of a.rs, b.rs alone, and a.rs again
+    assert done == ["f0, f1", "f2", "g", "f0"]
+    assert [a["function"] for a in out["metadata"]["abstractions_applied"]] == [
+        "f0",
+        "f1",
+        "f2",
+        "g",
+        "f0",
+    ]
+
+
+def test_batch_member_declines_are_recorded_and_the_rest_applied(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    r = [main.Candidate("result", "a.rs", f"f{i}", "") for i in range(3)]
+    monkeypatch.setattr(claude, "identify_candidates", _plan(*r))
+
+    def transform(project, cand, manifest, cfg):
+        _touch(project)
+        return "Done.\nDECLINED: `f1`: single check, nothing to collapse"
+
+    monkeypatch.setattr(claude, "transform_candidate", transform)
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    out = main.run_stage(_envelope(src, dst))
+    meta = out["metadata"]
+    assert [a["function"] for a in meta["abstractions_applied"]] == ["f0", "f2"]
+    assert meta["abstractions_declined"] == [
+        {
+            "kind": "result",
+            "function": "f1",
+            "reason": "single check, nothing to collapse",
+        }
+    ]
+
+
+def _subsumed(fn: str, by: str) -> "main.Candidate":
+    return main.Candidate("result", "a.rs", fn, "", subsumed_by=by)
+
+
+def test_failed_candidate_revives_what_it_subsumed(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    heap = main.Candidate("binaryheap", "a.rs", "heap_new", "")
+    later = main.Candidate("drop", "a.rs", "other_free", "")
+    plan = Plan(
+        accepted=[heap, later],
+        declined=[_subsumed("heap_insert", "heap_new"), _subsumed("x", "elsewhere")],
+    )
+    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: plan)
+    done: list[str] = []
+
+    def transform(project, cand, manifest, cfg):
+        done.append(cand.function)
+        if cand.function == "heap_new":
+            return "DECLINED: comparator"
+        return _touch(project)
+
+    monkeypatch.setattr(claude, "transform_candidate", transform)
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    out = main.run_stage(_envelope(src, dst))
+    assert done == ["heap_new", "heap_insert", "other_free"]
+    assert out["metadata"]["abstractions_revived"] == [
+        {"kind": "result", "function": "heap_insert"}
+    ]
+
+
+def test_applied_candidate_keeps_its_subsumed_ones_declined(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    heap = main.Candidate("binaryheap", "a.rs", "heap_new", "")
+    plan = Plan(accepted=[heap], declined=[_subsumed("heap_insert", "heap_new")])
+    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: plan)
+    done: list[str] = []
+    monkeypatch.setattr(claude, "transform_candidate", _recorder(done))
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    out = main.run_stage(_envelope(src, dst))
+    assert done == ["heap_new"]
+    assert out["metadata"]["abstractions_revived"] == []
+
+
+def test_rejected_candidate_revives_what_it_subsumed(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    heap = main.Candidate("binaryheap", "a.rs", "heap_new", "")
+    plan = Plan(accepted=[heap], declined=[_subsumed("heap_insert", "heap_new")])
+    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: plan)
+    done: list[str] = []
+    monkeypatch.setattr(claude, "transform_candidate", _recorder(done))
+    monkeypatch.setattr(claude, "repair_candidate", lambda *a, **k: None)
+    builds = iter([False] * 4 + [True] * 10)  # heap_new never builds
+    monkeypatch.setattr(main, "validate", lambda p: (next(builds), "error"))
+    out = main.run_stage(_envelope(src, dst))
+    assert done == ["heap_new", "heap_insert"]
+    assert [a["function"] for a in out["metadata"]["abstractions_applied"]] == [
+        "heap_insert"
+    ]

@@ -33,7 +33,9 @@ representative function (one that returns the status code / the nullable pointer
 Report it only when the recovery stays INTERNAL -- the code/pointer remains the
 `extern "C"` return. DECLINE if the status value is itself the observable contract
 in a way a `Result` cannot reproduce at the boundary, or if the "error code" is
-really a normal data return rather than a success/failure signal."""
+really a normal data return rather than a success/failure signal. Also decline
+when there is nothing to collapse: a single check-and-return, with no chain of
+checks, no `goto cleanup` ladder and no Rust caller that could use `?`."""
 
 _TRANSFORM_AGENTIC = """\
 In this Rust crate (C2Rust+CRAT output), recover idiomatic error handling in
@@ -50,10 +52,19 @@ Rules:
   convert to the raw pointer / null at the boundary.
 - The public `extern "C"` / `#[no_mangle]` signature and the observable return
   values do NOT change.
-- Introduce NO new `unsafe` beyond the `extern "C"` boundary; prefer `?` and safe
-  combinators (`ok_or`, `map`, `and_then`) over manual branching.
+- Shape: move the logic into a private function that returns `Result<T, E>` /
+  `Option<T>` (safe, per the rule on `unsafe` below), and make the public
+  function a thin wrapper that converts it back to the C code. Rust callers in
+  this crate call the private function and use `?`, not the public one. An
+  internal function (one that isn't public API) can simply return `Result`.
+  Do NOT wrap a body in an immediately-called closure (`(|| {{ ... }})()`), and
+  write guards as `if bad {{ return Err(e); }}`, not
+  `cond.then_some(()).ok_or(e)?`.
+- Prefer `?` and safe combinators (`ok_or`, `map`, `and_then`) over manual
+  branching.
 - Change ONLY this function and the private helpers it owns; leave unrelated code
   byte-for-byte unchanged, and do not alter any other `extern "C"` signature.
+@@RULES@@
 - The crate MUST still compile. Run `cargo build` and fix any errors you introduce
   before finishing.
 """
@@ -69,8 +80,17 @@ Rules:
   the EXACT C code at the boundary. Nullable `*mut` returns + null checks: use
   `Option` internally, convert to raw/null at the boundary.
 - The public `extern "C"` signature and observable return values do NOT change.
-- No new `unsafe` beyond the boundary; prefer `?` / safe combinators.
+- Shape: move the logic into a private function that returns `Result<T, E>` /
+  `Option<T>` (safe, per the rule on `unsafe` below), and make the public
+  function a thin wrapper that converts it back to the C code. Rust callers in
+  this crate call the private function and use `?`, not the public one. An
+  internal function (one that isn't public API) can simply return `Result`.
+  Do NOT wrap a body in an immediately-called closure (`(|| {{ ... }})()`), and
+  write guards as `if bad {{ return Err(e); }}`, not
+  `cond.then_some(()).ok_or(e)?`.
+- Prefer `?` / safe combinators.
 - Change ONLY this function and its private helpers.
+@@RULES@@
 - The file MUST still compile as part of the crate.
 
 Current contents of `{file}`:

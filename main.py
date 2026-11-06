@@ -47,10 +47,13 @@ from common import (
     STAGE_ID,
     STAGE_VERSION,
     SYMBOLIC_ANALYZERS,
+    BATCHED_KINDS,
     BackendError,
     Candidate,
     active_modules,
+    batch_candidate,
     decline_reason,
+    declined_members,
     validate,
 )
 
@@ -235,6 +238,25 @@ def _checkpoint(
     }
 
 
+def _where(c: Candidate) -> dict[str, str]:
+    return {"kind": c.kind, "function": c.function}
+
+
+def _next_step(queue: list[Candidate], size: int) -> list[Candidate]:
+    """Pop the next step off ``queue``: its head, plus up to ``size`` - 1 of the
+    candidates right after it with the same batched kind and file."""
+    step = [queue.pop(0)]
+    head = step[0]
+    while (
+        head.kind in BATCHED_KINDS
+        and len(step) < size
+        and queue
+        and (queue[0].kind, queue[0].file) == (head.kind, head.file)
+    ):
+        step.append(queue.pop(0))
+    return step
+
+
 def _tree(root: Path) -> dict[str, bytes]:
     """Every file under ``root`` except ``target/`` and ``Cargo.lock``, by path."""
     return {
@@ -300,6 +322,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     manifest = tomllib.loads((src / "proctor.toml").read_text(encoding="utf-8"))
     max_repair = int(config.get("max_repair_iterations", 3))
     budget = _Budget.from_envelope(envelope, backend)
+    batch_size = int(config.get("batch_size", 8))
 
     base: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -314,6 +337,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     rejected: list[dict[str, str]] = []
     declined: list[dict[str, str]] = []
     not_attempted: list[dict[str, str]] = []
+    revived: list[dict[str, str]] = []
     checkpoints: list[dict[str, Any]] = []
     budget_stop: str | None = None
     give_up = ""
@@ -354,76 +378,106 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
         # already guards against this; mirror that tolerance here.
         shutil.copytree(src, dst, symlinks=True)
 
-        # Each candidate starts from the crate as the previous ones left it. One
-        # that still doesn't build after its repairs, or crashes the backend, is
-        # undone, so it can't sink the candidates already recovered.
+        # Each step starts from the crate as the previous ones left it. A step is
+        # one candidate, or consecutive same-file result/option candidates
+        # transformed in one call. One that still doesn't build after its
+        # repairs, or crashes the backend, is undone, so it can't sink the
+        # candidates already recovered.
         # A candidate the model declines, or whose transform changes nothing, is
-        # recorded as declined, not applied. One whose target an earlier
-        # candidate removed is skipped without a call. When the budget runs out,
-        # the rest of the plan is listed as not attempted.
-        for i, candidate in enumerate(candidates):
-            where = {"kind": candidate.kind, "function": candidate.function}
+        # recorded as declined, not applied. One whose target an earlier step
+        # removed is skipped without a call. A candidate the plan declined as
+        # subsumed by one that then isn't applied is tried after it after all.
+        # When the budget runs out, the rest of the plan is listed as not
+        # attempted.
+        queue = list(candidates)
+        revivable = [
+            c for c in plan.declined if c.subsumed_by and c.kind in active_kinds
+        ]
+        while queue:
+            step = _next_step(queue, batch_size)
             budget_stop = budget.stop_reason()
             if budget_stop:
                 not_attempted = [
-                    {"kind": c.kind, "function": c.function} for c in candidates[i:]
+                    {"kind": c.kind, "function": c.function} for c in step + queue
                 ]
                 break
-            if not _present(dst, candidate.function):
-                declined.append({**where, "reason": "moot: no longer in the crate"})
+            for c in [c for c in step if not _present(dst, c.function)]:
+                step.remove(c)
+                declined.append({**_where(c), "reason": "moot: no longer in the crate"})
+            if not step:
                 continue
-            budget.begin()  # measures this candidate's cost and time
+            call = batch_candidate(step)
+            failed: list[Candidate] = []
+            budget.begin()  # measures this step's cost and time
             try:
                 with _Snapshot(dst) as snap:
                     try:
-                        reply = backend.transform_candidate(
-                            dst, candidate, manifest, config
-                        )
+                        reply = backend.transform_candidate(dst, call, manifest, config)
                         why = decline_reason(reply or "")
-                        if why is not None or not snap.changed():
+                        if (why is not None and len(step) == 1) or not snap.changed():
                             snap.restore()  # a decline may still have left edits
-                            declined.append(
+                            declined += [
                                 {
-                                    **where,
+                                    **_where(c),
                                     "reason": why or "the transform changed nothing",
                                 }
-                            )
+                                for c in step
+                            ]
+                            failed = step
                             continue
                         ok, detail = validate(dst)
                         attempts = 0
                         while not ok and attempts < max_repair:
-                            backend.repair_candidate(dst, candidate, detail, config)
+                            backend.repair_candidate(dst, call, detail, config)
                             ok, detail = validate(dst)
                             attempts += 1
                     except BackendError as exc:
                         ok, detail = False, f"{type(exc).__name__}: {exc}"
                     if not ok:
                         snap.restore()
-                        rejected.append(
-                            {
-                                "kind": candidate.kind,
-                                "function": candidate.function,
-                                "reason": detail[:300],
-                            }
-                        )
+                        rejected += [
+                            {**_where(c), "reason": detail[:300]} for c in step
+                        ]
+                        failed = step
                         continue
-                    entry: dict[str, Any] = {
-                        "kind": candidate.kind,
-                        "function": candidate.function,
-                    }
+                    skipped = declined_members(reply or "", [c.function for c in step])
+                    for c in step:
+                        if c.function in skipped:
+                            declined.append(
+                                {**_where(c), "reason": skipped[c.function]}
+                            )
+                            failed.append(c)
+                    refines: dict[str, Any] = {}
                     if config.get("quality_gate"):
-                        # Judge this candidate against the crate as it was before
-                        # it, so earlier candidates' edits aren't counted as its own.
-                        log = _refine_loop(backend, snap.copy, dst, candidate, config)
-                        entry["refines"] = sum(r["outcome"] == "kept" for r in log)
-                        entry["refine_log"] = log
-                    applied.append(entry)
+                        # Judge this step against the crate as it was before it,
+                        # so earlier steps' edits aren't counted as its own.
+                        log = _refine_loop(backend, snap.copy, dst, call, config)
+                        refines = {
+                            "refines": sum(r["outcome"] == "kept" for r in log),
+                            "refine_log": log,
+                        }
+                    applied += [
+                        {**_where(c), **refines} for c in step if c not in failed
+                    ]
                     if checkpoints_dir is not None:
                         checkpoints.append(
-                            _checkpoint(dst, checkpoints_dir, len(applied), candidate)
+                            _checkpoint(
+                                dst, checkpoints_dir, len(checkpoints) + 1, call
+                            )
                         )
             finally:
                 budget.end()
+                # A failed candidate's subsumed ones go next, so what it would
+                # have covered is still recovered.
+                back = [
+                    r
+                    for r in revivable
+                    if r.subsumed_by in {c.function for c in failed}
+                ]
+                for r in back:
+                    revivable.remove(r)
+                    revived.append(_where(r))
+                queue[:0] = back
     except BackendError as exc:
         # Identify crashed or ran out of budget (an LLM/API error, a bad reply).
         # Give up: the handling below never leaves partially-edited code behind
@@ -463,6 +517,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                     "abstractions_rejected": rejected,
                     "abstractions_declined": declined,
                     **_budget_meta(not_attempted, budget_stop),
+                    "abstractions_revived": revived,
                     "plan": plan_rows,
                 },
                 "error": f"abstraction recovery did not validate: {reason[:500]}",
@@ -480,6 +535,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                 "abstractions_rejected": rejected,
                 "abstractions_declined": declined,
                 **_budget_meta(not_attempted, budget_stop),
+                "abstractions_revived": revived,
                 "plan": plan_rows,
             },
             "error": None,
@@ -498,6 +554,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
             "abstractions_rejected": rejected,
             "abstractions_declined": declined,
             **_budget_meta(not_attempted, budget_stop),
+            "abstractions_revived": revived,
             "checkpoints": checkpoints,
             "plan": plan_rows,
             **backend.extra_metadata(),

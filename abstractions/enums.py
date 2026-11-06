@@ -73,9 +73,9 @@ Rules:
   prints / returns is unchanged. The tagged type must stay INTERNAL; if a public
   signature mentions it, keep a thin boundary conversion rather than exposing the
   enum across `extern "C"`.
-- Prefer safe code: the enum + `match` should remove the raw-pointer / tag casts
-  the old dispatch used. Do NOT introduce new `unsafe` beyond the minimum the
-  `extern "C"` boundary already requires.
+- The enum + `match` should remove the raw-pointer / tag casts the old dispatch
+  used.
+@@RULES@@
 - The crate MUST still compile. Run `cargo build` and fix any errors you
   introduce before finishing.
 """

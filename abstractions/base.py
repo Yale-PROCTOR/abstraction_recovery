@@ -36,7 +36,9 @@ class Candidate:
 
     ``source`` is who found it: ``analyzer`` (a symbolic checker) or ``llm``.
     ``reason`` is the identify reply's one-line reason for accepting or
-    declining it."""
+    declining it. ``subsumed_by`` names the accepted candidate's function that
+    a declined one was judged moot under; if that one isn't applied, this one
+    is tried after all."""
 
     kind: str
     file: str
@@ -44,6 +46,7 @@ class Candidate:
     description: str
     source: str = "llm"
     reason: str = ""
+    subsumed_by: str = ""
 
 
 @dataclass
@@ -74,8 +77,9 @@ class Abstraction:
     # `transform_agentic` for claude/opencode (edit-in-place, run cargo),
     # `transform_single` for the single-shot llm (whole file in/out). Templates
     # take {function} {file} {target} (+ {content} for single); use `{{ }}` for
-    # literal braces. transform_single=None => llm declines this family (e.g. a
-    # whole-crate migration).
+    # literal braces. Each has one `@@RULES@@` line, where the rules shared by
+    # every family go (`rules.py`). transform_single=None => llm declines this
+    # family (e.g. a whole-crate migration).
     transform_agentic: str = ""
     transform_single: str | None = None
 
@@ -135,11 +139,13 @@ DECLINE it if any clearly fails:
      behavior is something no std collection provides.
 
 Do NOT decline merely because a field exposes a pointer/capacity you can sync,
-because you are unsure whether the layout is tested, or because the code is
-unsafe C-idiom. If no disqualifier clearly applies, ACCEPT it. List EACH distinct
-recoverable structure you find (by kind / by type); do NOT collapse to a single
-pick when several qualify. Every accepted candidate is transformed, and test
-vectors check each one.
+because you are unsure whether a caller depends on the layout, because the
+recovery will need `unsafe` at the `extern "C"` boundary (calling a
+caller-supplied C callback, reading a pointer the caller passed in), or because
+the code is unsafe C-idiom. If no disqualifier clearly applies, ACCEPT it: a
+declined candidate is never tried. List EACH distinct recoverable structure you
+find (by kind / by type); do NOT collapse to a single pick when several qualify.
+Every accepted candidate is transformed.
 
 Put the accepted candidates in the ORDER TO APPLY them. Each is applied to the
 crate as the earlier ones left it, so:
@@ -151,7 +157,8 @@ crate as the earlier ones left it, so:
   - DECLINE WHAT IS SUBSUMED. If an accepted candidate makes another one moot --
     error handling on a function of a structure you are replacing with a std
     collection, or cleanup of memory that collection will own -- decline the
-    moot one and name the candidate that subsumes it.
+    moot one and give the subsuming candidate's function in `subsumed_by`. If
+    that recovery fails, the moot one is tried after all.
   - Within the same level, higher IMPACT first -- and "impact" is NOT "easiest".
     A structure is higher-impact when it PERVADES the crate (its type is threaded
     through many functions / files) or when recovering it removes the most unsafe
@@ -164,7 +171,8 @@ to apply them, then the declined ones. Each item:
   "kind": "<@@KINDS@@>",
   "description": "<one line: what it is and where>",
   "decision": "accept" or "decline",
-  "reason": "<one line: why; for a subsumed candidate, which one subsumes it>"}}
+  "reason": "<one line: why>",
+  "subsumed_by": "<for a candidate declined as subsumed: the subsuming candidate's function; else omit>"}}
 Nothing to recover and no analyzer candidates -> [].
 """
 

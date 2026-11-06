@@ -15,4 +15,7 @@ rust_project = true
 [config]
 abstractions = { type = "array", default = ["vec"], doc = "abstraction kinds to attempt" }
 max_repair_iterations = { type = "integer", default = 3, doc = "LLM repair attempts per candidate" }
+identify_timeout_s = { type = "integer", default = 300, doc = "seconds the plan call may take" }
+transform_timeout_s = { type = "integer", doc = "seconds one transform or repair call may take (default: llm 600, claude/opencode 900)" }
+batch_size = { type = "integer", default = 8, doc = "most same-file result/option candidates in one transform call" }
 on_give_up = { type = "string", default = "skip", doc = "skip = fail-open (forward input unchanged) | fail" }

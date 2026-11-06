@@ -28,6 +28,7 @@ from common import (
     Candidate,
     Plan,
     agentic_transform_prompt,
+    call_timeout,
     identify_prompt,
     plan_from_json,
 )
@@ -107,7 +108,7 @@ def _run_claude(
 _TELEMETRY = Telemetry(
     provider="anthropic",
     default_model="claude-code",
-    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 5, "repair": 2},
+    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 10, "repair": 2},
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
 _TURNS: dict[str, int] = {"n": 0}  # agent turn count (claude-specific metadata)
@@ -154,9 +155,13 @@ def identify_candidates(
     config: dict[str, Any],
     hints: list[Candidate],
 ) -> Plan:
-    prompt = identify_prompt(config, hints)
+    prompt = identify_prompt(config, hints, manifest)
     result = _run_claude(
-        prompt, project, allowed_tools=_READ_TOOLS, max_turns=8, timeout=300
+        prompt,
+        project,
+        allowed_tools=_READ_TOOLS,
+        max_turns=8,
+        timeout=call_timeout(config, "identify", 300),
     )
     text = _account("identify", prompt, result)
     return plan_from_json(text, hints)
@@ -168,9 +173,13 @@ def transform_candidate(
     manifest: dict[str, Any],
     config: dict[str, Any],
 ) -> str:
-    prompt = agentic_transform_prompt(candidate)
+    prompt = agentic_transform_prompt(candidate, manifest)
     result = _run_claude(
-        prompt, project, allowed_tools=_EDIT_TOOLS, max_turns=30, timeout=900
+        prompt,
+        project,
+        allowed_tools=_EDIT_TOOLS,
+        max_turns=30,
+        timeout=call_timeout(config, "transform", 900),
     )
     return _account("transform", prompt, result)
 
@@ -182,6 +191,10 @@ def repair_candidate(
         function=candidate.function, file=candidate.file, errors=errors[-3000:]
     )
     result = _run_claude(
-        prompt, project, allowed_tools=_EDIT_TOOLS, max_turns=30, timeout=900
+        prompt,
+        project,
+        allowed_tools=_EDIT_TOOLS,
+        max_turns=30,
+        timeout=call_timeout(config, "transform", 900),
     )
     _account("repair", prompt, result)

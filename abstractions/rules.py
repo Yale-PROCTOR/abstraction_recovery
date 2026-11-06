@@ -1,0 +1,108 @@
+"""Rules every transform prompt carries, whatever the family.
+
+A family's transform template says WHAT to recover; these rules say how every
+recovery must behave. Each family template has one ``@@RULES@@`` line, where
+``render`` puts the rules in ``RULES`` order. To add a rule, define a ``Rule``
+and add it to ``RULES``; no template changes.
+
+Rule text is formatted with the template, so it may use ``{function}``,
+``{file}`` and ``{target}``, and must write literal braces as ``{{ }}``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class Rule:
+    """One rule for every transform prompt.
+
+    ``agentic`` is the text for the agentic backends (claude, opencode), which
+    edit the crate in place; ``single`` is the text for the single-shot ``llm``
+    backend, which returns the whole file (None: the same as ``agentic``).
+    ``batch_only`` rules appear only when one call transforms several
+    functions."""
+
+    name: str
+    agentic: str
+    single: str | None = None
+    batch_only: bool = False
+
+
+SAFE_INSIDE = Rule(
+    name="safe-inside",
+    agentic="""\
+- SAFE INSIDE, UNSAFE ONLY AT THE API. This is about the code this recovery
+  writes or changes; leftover C2Rust `unsafe` in code it doesn't touch stays as
+  it is. In that code the goal is safe Rust everywhere except the public API:
+  - The public API functions keep their C signatures, so they are the only place
+    raw pointers are handled: check for null, turn each pointer into a reference
+    or value once, and call safe code.
+  - Every internal function you write or change, and the logic you move out of a
+    public function, is safe Rust: it takes references (`&T`, `&mut T`), slices
+    and owned values, not raw pointers, and is not an `unsafe fn`.
+  - Remove the `unsafe` the recovery makes unnecessary: pointer walks, offset
+    arithmetic and manual allocation of what the new abstraction now owns.
+  - The only other `unsafe` allowed is calling a function pointer the C caller
+    supplied (a comparator, a hash or free callback); wrap it in one small helper
+    (an `Ord` impl, a closure).
+""",
+)
+
+#: one call for several functions (``common.batch_candidate``); the agentic reply
+#: declines members one by one (``common.declined_members``).
+BATCH = Rule(
+    name="batch",
+    agentic="""\
+- `{function}` names several functions. Recover each one in this pass, and
+  propagate with `?` where one calls another. Leave any that doesn't fit
+  unchanged and end your reply with one line for each:
+  `DECLINED: <function>: <one-line reason>`.
+""",
+    single="""\
+- `{function}` names several functions: recover each one in this file, and leave
+  any that doesn't fit unchanged.
+""",
+    batch_only=True,
+)
+
+#: the way out when a candidate can't be recovered; ``common.decline_reason``
+#: reads the line back from the reply.
+DECLINE = Rule(
+    name="decline",
+    agentic="""\
+- Decline only if the recovery can't be done without changing an `extern "C"`
+  signature or the observable behavior, or an earlier recovery already replaced
+  or removed what `{function}` names. A partial recovery beats none. To decline,
+  change NOTHING and end your reply with one line: `DECLINED: <one-line reason>`.
+""",
+    single="""\
+- Decline only if the recovery can't be done without changing an `extern "C"`
+  signature or the observable behavior, or an earlier recovery already replaced
+  or removed what `{function}` names. A partial recovery beats none. To decline,
+  reply with ONLY one line instead of the file: `DECLINED: <one-line reason>`.
+""",
+)
+
+RULES: tuple[Rule, ...] = (SAFE_INSIDE, BATCH, DECLINE)
+
+#: the line in each family's transform template that the rules replace
+SLOT = "@@RULES@@\n"
+
+
+def render(*, single: bool, batch: bool) -> str:
+    """The rules for one transform prompt: the single-shot or agentic text, with
+    the batch-only rules only for a batch."""
+    return "".join(
+        (r.single if single and r.single is not None else r.agentic)
+        for r in RULES
+        if batch or not r.batch_only
+    )
+
+
+def fill(template: str, *, single: bool, batch: bool) -> str:
+    """``template`` with its ``@@RULES@@`` line replaced by the rules."""
+    if template.count(SLOT) != 1:
+        raise ValueError("a transform template needs exactly one @@RULES@@ line")
+    return template.replace(SLOT, render(single=single, batch=batch))

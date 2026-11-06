@@ -71,20 +71,21 @@ Rules:
 - Preserve the EXACT public API: every `extern "C"` / `#[no_mangle]`
   function keeps its signature and linkage. Callers must not notice.
 - Preserve observable behavior: the same results, ordering, and side
-  effects the test vectors check.
+  effects.
 - Back the structure with `{target}` and express its operations through
   that collection's API; remove the now-dead hand-rolled allocation /
   linking / hashing / balancing code it subsumes.
-- Do NOT introduce new `unsafe`. The only permitted unsafe is the minimum
-  required at the `extern "C"` boundary itself; express the collection's
-  operations through its SAFE std API. Do not retain raw pointers
-  (`*mut`/`*const`), `Box::into_raw`/`from_raw`, or `malloc`/`free` for
-  data the collection now owns.
+- Express the collection's operations through its safe std API. Do not
+  retain raw pointers (`*mut`/`*const`), `Box::into_raw`/`from_raw`, or
+  `malloc`/`free` for data the collection now owns.
+- Loops over the old structure are uses of it: rewrite each one to iterate the
+  collection (`for x in &values`), not an index or link walk over its accessors.
 - Change ONLY this data structure: its type/definition and the code that
   reads or writes it. Do NOT modify any other code, and do NOT "improve"
   unrelated lines even if they look unidiomatic or unsafe -- leave the rest
   byte-for-byte unchanged. Other pipeline stages own those; this keeps the
   change small, reviewable, and cleanly attributable per stage.
+@@RULES@@
 - The crate MUST still compile. Run `cargo build` and fix any errors you
   introduce before finishing.
 """
@@ -102,14 +103,15 @@ Rules:
 - Back the structure with `{target}` and express its operations through that
   collection's API; remove the now-dead hand-rolled allocation / linking /
   hashing / balancing code it subsumes.
-- Do NOT introduce new `unsafe`. The only permitted unsafe is the minimum
-  required at the `extern "C"` boundary itself; express the collection's
-  operations through its SAFE std API. Do not retain raw pointers
-  (`*mut`/`*const`), `Box::into_raw`/`from_raw`, or `malloc`/`free` for data
-  the collection now owns.
+- Express the collection's operations through its safe std API. Do not retain
+  raw pointers (`*mut`/`*const`), `Box::into_raw`/`from_raw`, or `malloc`/`free`
+  for data the collection now owns.
+- Loops over the old structure are uses of it: rewrite each one to iterate the
+  collection (`for x in &values`), not an index or link walk over its accessors.
 - Change ONLY this data structure: its type/definition and the code that reads
   or writes it. Do NOT modify unrelated code, and do NOT "improve" unrelated
   lines even if they look unidiomatic or unsafe.
+@@RULES@@
 - The file MUST still compile as part of the crate.
 
 Current contents of `{file}`:

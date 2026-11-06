@@ -35,6 +35,7 @@ from common import (
     Candidate,
     Plan,
     decline_reason,
+    call_timeout,
     identify_prompt,
     plan_from_json,
     single_transform_prompt,
@@ -60,7 +61,7 @@ _TELEMETRY = Telemetry(
     default_model=_DEFAULT_MODEL,
     prompt_versions={
         "identify": IDENTIFY_VERSION,
-        "transform": 3,
+        "transform": 8,
         "repair": 1,
         "refine": 1,
     },
@@ -253,12 +254,17 @@ def identify_candidates(
         parts.append(chunk)
         used += len(chunk)
 
-    user = identify_prompt(config, hints) + "\n\nThe crate's source:\n" + "".join(parts)
+    user = (
+        identify_prompt(config, hints, manifest)
+        + "\n\nThe crate's source:\n"
+        + "".join(parts)
+    )
     reply = _chat(
         "You are a careful Rust code reviewer. Reply with ONLY the requested JSON.",
         user,
         kind="identify",
         config=config,
+        timeout=call_timeout(config, "identify", 300),
     )
     return plan_from_json(reply, hints)
 
@@ -279,12 +285,18 @@ def transform_candidate(
     if not path.is_file():
         raise LlmError(f"candidate file not found: {candidate.file}")
     content = path.read_text(encoding="utf-8", errors="replace")
-    user = single_transform_prompt(candidate, content)
+    user = single_transform_prompt(candidate, content, manifest)
     if user is None:  # agentic-only family without a single-shot prompt
         raise LlmError(
             f"'{candidate.kind}' has no single-shot transform; use an agentic backend"
         )
-    reply = _chat(_TRANSFORM_SYS, user, kind="transform", config=config, timeout=600)
+    reply = _chat(
+        _TRANSFORM_SYS,
+        user,
+        kind="transform",
+        config=config,
+        timeout=call_timeout(config, "transform", 600),
+    )
     if decline_reason(reply) is None:
         path.write_text(_extract_code(reply) + "\n", encoding="utf-8")
     return reply
@@ -308,7 +320,7 @@ def repair_candidate(
         ),
         kind="repair",
         config=config,
-        timeout=600,
+        timeout=call_timeout(config, "transform", 600),
     )
     path.write_text(_extract_code(reply) + "\n", encoding="utf-8")
 
@@ -334,6 +346,6 @@ def refine_candidate(
         ),
         kind="refine",
         config=config,
-        timeout=600,
+        timeout=call_timeout(config, "transform", 600),
     )
     path.write_text(_extract_code(reply) + "\n", encoding="utf-8")
