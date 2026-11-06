@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+import common
 import llm_abstraction_recovery as llm
 from common import BackendError, Candidate
 
@@ -95,3 +96,13 @@ def test_chat_requires_api_key(monkeypatch):
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     with pytest.raises(BackendError):
         llm._chat("sys", "user", kind="identify", config={})
+
+
+def test_transform_decline_leaves_the_file_alone(tmp_path, monkeypatch):
+    proj = _project(tmp_path)
+    before = (proj / "src" / "list.rs").read_text(encoding="utf-8")
+    monkeypatch.setattr(llm, "_chat", lambda *a, **k: "DECLINED: hands out nodes")
+    cand = Candidate(kind="vec", file="src/list.rs", function="l_new", description="")
+    reply = llm.transform_candidate(proj, cand, {}, {})
+    assert common.decline_reason(reply) == "hands out nodes"
+    assert (proj / "src" / "list.rs").read_text(encoding="utf-8") == before

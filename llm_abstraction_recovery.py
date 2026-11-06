@@ -34,6 +34,7 @@ from common import (
     BackendError,
     Candidate,
     Plan,
+    decline_reason,
     identify_prompt,
     plan_from_json,
     single_transform_prompt,
@@ -59,7 +60,7 @@ _TELEMETRY = Telemetry(
     default_model=_DEFAULT_MODEL,
     prompt_versions={
         "identify": IDENTIFY_VERSION,
-        "transform": 2,
+        "transform": 3,
         "repair": 1,
         "refine": 1,
     },
@@ -168,7 +169,7 @@ def _extract_code(text: str) -> str:
 _TRANSFORM_SYS = (
     "You rewrite exactly one file of a Rust crate (C2Rust+CRAT output). You "
     "output only the complete rewritten file in a single ```rust code block, "
-    "with no explanation."
+    "with no explanation, or a single DECLINED line when asked to decline."
 )
 
 _REPAIR_SYS = _TRANSFORM_SYS
@@ -267,7 +268,7 @@ def transform_candidate(
     candidate: Candidate,
     manifest: dict[str, Any],
     config: dict[str, Any],
-) -> None:
+) -> str:
     if candidate.kind in WHOLE_CRATE_KINDS:
         raise LlmError(
             f"'{candidate.kind}' recovery is a whole-crate migration that the "
@@ -284,7 +285,9 @@ def transform_candidate(
             f"'{candidate.kind}' has no single-shot transform; use an agentic backend"
         )
     reply = _chat(_TRANSFORM_SYS, user, kind="transform", config=config, timeout=600)
-    path.write_text(_extract_code(reply) + "\n", encoding="utf-8")
+    if decline_reason(reply) is None:
+        path.write_text(_extract_code(reply) + "\n", encoding="utf-8")
+    return reply
 
 
 def repair_candidate(

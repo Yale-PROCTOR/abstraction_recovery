@@ -9,7 +9,7 @@ Anthropic credits.
 
 Interface ``main.run_stage`` dispatches to:
     identify_candidates(project, manifest, config, hints) -> Plan
-    transform_candidate(project, candidate, manifest, config) -> None   # edits in place
+    transform_candidate(project, candidate, manifest, config) -> str    # edits in place; the reply
     repair_candidate(project, candidate, errors, config) -> None        # edits in place
     tail() -> dict            # {models, usage, prompts} for the output envelope
     extra_metadata() -> dict  # backend-specific success metadata
@@ -149,7 +149,7 @@ def _run_opencode(
 _TELEMETRY = Telemetry(
     provider="openai",
     default_model="opencode",
-    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 4, "repair": 2},
+    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 5, "repair": 2},
     extra_usage=("cached_write_tokens", "reasoning_tokens"),
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
@@ -204,11 +204,12 @@ def transform_candidate(
     candidate: Candidate,
     manifest: dict[str, Any],
     config: dict[str, Any],
-) -> None:
+) -> str:
     model = _model(config)
     prompt = agentic_transform_prompt(candidate)
-    _run_opencode(prompt, project, model=model, timeout=900)
+    text = _run_opencode(prompt, project, model=model, timeout=900)
     _account("transform", model)
+    return text
 
 
 def repair_candidate(

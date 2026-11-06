@@ -192,3 +192,18 @@ def test_finder_searches_submodule_tools_first() -> None:
         r.replace("\\", "/").endswith("/tools") and "abstraction-recovery" not in r
         for r in roots
     )
+
+
+def test_every_transform_prompt_offers_a_decline() -> None:
+    for kind in ("vec", "tagged_union", "result", "drop", "generic"):
+        c = Candidate(kind=kind, file="a.rs", function="f", description="")
+        assert "DECLINED: <one-line reason>" in common.agentic_transform_prompt(c)
+    vec = Candidate(kind="vec", file="a.rs", function="f", description="")
+    assert "DECLINED: <one-line reason>" in common.single_transform_prompt(vec, "x")
+
+
+def test_decline_reason_reads_the_last_declined_line() -> None:
+    assert common.decline_reason("Rewrote it.") is None
+    assert common.decline_reason("`DECLINED: nodes escape`") == "nodes escape"
+    assert common.decline_reason("**DECLINED:** x\nDECLINED: y") == "y"
+    assert common.decline_reason("DECLINED:") == "declined"

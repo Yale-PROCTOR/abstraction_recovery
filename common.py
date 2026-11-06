@@ -115,11 +115,33 @@ def _target_for(candidate: Candidate) -> str:
     return _module_for(candidate).kind_target[candidate.kind]
 
 
+#: appended to every family's transform prompt: the way out when a candidate
+#: doesn't fit. ``decline_reason`` reads the line back from the reply.
+_DECLINE_AGENTIC = """\
+- If, on reading the code, this recovery would not be clean or safe, or an
+  earlier recovery already replaced or removed what `{function}` names, change
+  NOTHING and end your reply with one line: `DECLINED: <one-line reason>`.
+"""
+_DECLINE_SINGLE = """
+Exception: if, on reading the code, this recovery would not be clean or safe,
+or an earlier recovery already replaced or removed what `{function}` names,
+reply with ONLY one line instead of the file: `DECLINED: <one-line reason>`.
+"""
+_DECLINED = re.compile(r"^[\s`*]*DECLINED:\s*(.*?)[\s`*]*$", re.MULTILINE)
+
+
+def decline_reason(reply: str) -> str | None:
+    """The reason in a transform reply's ``DECLINED:`` line (the last one), or
+    None when the model didn't decline."""
+    found = _DECLINED.findall(reply)
+    return (found[-1] or "declined") if found else None
+
+
 def agentic_transform_prompt(candidate: Candidate) -> str:
     """The agentic (claude/opencode) transform prompt for a candidate, from the
-    family that owns its kind."""
+    family that owns its kind, with the shared decline rule."""
     mod = _module_for(candidate)
-    return mod.transform_agentic.format(
+    return (mod.transform_agentic + _DECLINE_AGENTIC).format(
         function=candidate.function, file=candidate.file, target=_target_for(candidate)
     )
 
@@ -130,7 +152,7 @@ def single_transform_prompt(candidate: Candidate, content: str) -> str | None:
     mod = _module_for(candidate)
     if mod.transform_single is None:
         return None
-    return mod.transform_single.format(
+    return (mod.transform_single + _DECLINE_SINGLE).format(
         function=candidate.function,
         file=candidate.file,
         target=_target_for(candidate),

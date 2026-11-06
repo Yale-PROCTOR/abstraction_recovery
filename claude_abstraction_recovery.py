@@ -5,7 +5,7 @@ C-idiom data structure in a C2Rust+CRAT crate. This is the default backend;
 ``main.run_stage`` dispatches to the interface it exposes:
 
     identify_candidates(project, manifest, config, hints) -> Plan
-    transform_candidate(project, candidate, manifest, config) -> None   # edits in place
+    transform_candidate(project, candidate, manifest, config) -> str    # edits in place; the reply
     repair_candidate(project, candidate, errors, config) -> None        # edits in place
     tail() -> dict            # {models, usage, prompts} for the output envelope
     extra_metadata() -> dict  # backend-specific success metadata (turns)
@@ -107,7 +107,7 @@ def _run_claude(
 _TELEMETRY = Telemetry(
     provider="anthropic",
     default_model="claude-code",
-    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 4, "repair": 2},
+    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 5, "repair": 2},
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
 _TURNS: dict[str, int] = {"n": 0}  # agent turn count (claude-specific metadata)
@@ -167,12 +167,12 @@ def transform_candidate(
     candidate: Candidate,
     manifest: dict[str, Any],
     config: dict[str, Any],
-) -> None:
+) -> str:
     prompt = agentic_transform_prompt(candidate)
     result = _run_claude(
         prompt, project, allowed_tools=_EDIT_TOOLS, max_turns=30, timeout=900
     )
-    _account("transform", prompt, result)
+    return _account("transform", prompt, result)
 
 
 def repair_candidate(

@@ -23,9 +23,38 @@ metric computation; prompt content is covered by the per-family tests."""
 
 from pathlib import Path
 
+import pytest
+
 import claude_abstraction_recovery as claude
 import main
 from abstractions.base import Plan
+
+
+_real_present = main._present
+
+
+@pytest.fixture(autouse=True)
+def _names_present(monkeypatch):
+    """The fixture crate doesn't mention the stub candidates' names, which would
+    make every candidate moot; the moot check has its own tests."""
+    monkeypatch.setattr(main, "_present", lambda crate, name: True)
+
+
+def _touch(project, *a, **k) -> str:
+    """A stub transform that edits the crate (an unchanged crate is a decline)."""
+    lib = project / "src" / "lib.rs"
+    lib.write_text(lib.read_text(encoding="utf-8") + "// recovered\n", encoding="utf-8")
+    return ""
+
+
+def _recorder(done, attr="function"):
+    """A stub transform that edits the crate and records each candidate."""
+
+    def transform(project, cand, manifest, cfg):
+        done.append(getattr(cand, attr))
+        return _touch(project)
+
+    return transform
 
 
 def _plan(*cands):
@@ -74,7 +103,7 @@ def test_backend_crash_fails_open(tmp_path, monkeypatch):
 def test_validate_fail_fails_open(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
     monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
-    monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(claude, "transform_candidate", _touch)
     monkeypatch.setattr(claude, "repair_candidate", lambda *a, **k: None)
     monkeypatch.setattr(main, "validate", lambda p: (False, "build failed"))
 
@@ -102,7 +131,7 @@ def test_crash_with_on_give_up_fail_reports_failure_but_no_partial(
 def test_success_keeps_output(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
     monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
-    monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(claude, "transform_candidate", _touch)
     monkeypatch.setattr(main, "validate", lambda p: (True, ""))
 
     out = main.run_stage(_envelope(src, dst))
@@ -145,7 +174,7 @@ def _seq(reports):
 
 def _stub_ok_transform(monkeypatch):
     monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
-    monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(claude, "transform_candidate", _touch)
     monkeypatch.setattr(main, "validate", lambda p: (True, ""))
 
 
@@ -198,7 +227,7 @@ def test_refine_build_break_reverts_to_last_building_version(tmp_path, monkeypat
     src, dst = _src(tmp_path), tmp_path / "out"
     cand = main.Candidate(kind="vec", file="src/lib.rs", function="f", description="d")
     monkeypatch.setattr(claude, "identify_candidates", _plan(cand))
-    monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(claude, "transform_candidate", _touch)
     monkeypatch.setattr(quality, "assess", lambda *a, **k: _dirty())
 
     # validate: True on the main-loop build (1), False right after refine (2),
@@ -219,7 +248,9 @@ def test_refine_build_break_reverts_to_last_building_version(tmp_path, monkeypat
     out = main.run_stage(_envelope(src, dst, {"quality_gate": True}))
     assert out["status"] == "success"
     # the build-breaking refine was reverted -> the last building version stands.
-    assert (dst / "src" / "lib.rs").read_text(encoding="utf-8") == "// input\n"
+    assert (dst / "src" / "lib.rs").read_text(encoding="utf-8") == (
+        "// input\n// recovered\n"
+    )
     applied = out["metadata"]["abstractions_applied"][0]
     assert applied["refines"] == 0
     assert [r["outcome"] for r in applied["refine_log"]] == ["build_failed"]
@@ -229,7 +260,12 @@ def test_output_has_stage_facts_not_a_quality_panel(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
     _stub_ok_transform(monkeypatch)
     out = main.run_stage(_envelope(src, dst))
-    assert out["metrics"] == {"candidates": 1, "applied": 1, "rejected": 0}
+    assert out["metrics"] == {
+        "candidates": 1,
+        "applied": 1,
+        "rejected": 0,
+        "declined": 0,
+    }
     assert "recovery_quality" not in out["metadata"]
     assert out["metadata"]["abstractions_applied"] == [{"kind": "vec", "function": "f"}]
 
@@ -251,6 +287,7 @@ def _two_candidates(monkeypatch, second_transform):
             )
         else:
             second_transform(project)
+        return ""
 
     monkeypatch.setattr(claude, "transform_candidate", transform)
     monkeypatch.setattr(claude, "repair_candidate", lambda *x, **k: None)
@@ -274,7 +311,12 @@ def test_failing_candidate_is_undone_and_earlier_one_kept(tmp_path, monkeypatch)
     assert out["status"] == "success"
     assert (dst / "src" / "lib.rs").read_text(encoding="utf-8") == "// a recovered\n"
     assert not (dst / "src" / "extra.rs").exists()  # the whole candidate is undone
-    assert out["metrics"] == {"candidates": 2, "applied": 1, "rejected": 1}
+    assert out["metrics"] == {
+        "candidates": 2,
+        "applied": 1,
+        "rejected": 1,
+        "declined": 0,
+    }
     assert out["metadata"]["abstractions_rejected"][0]["function"] == "b"
 
 
@@ -315,7 +357,7 @@ def test_quality_baseline_is_the_crate_before_each_candidate(tmp_path, monkeypat
 def test_all_candidates_rejected_falls_back_to_input(tmp_path, monkeypatch):
     src, dst = _src(tmp_path), tmp_path / "out"
     monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
-    monkeypatch.setattr(claude, "transform_candidate", lambda *a, **k: None)
+    monkeypatch.setattr(claude, "transform_candidate", _touch)
     monkeypatch.setattr(claude, "repair_candidate", lambda *a, **k: None)
     monkeypatch.setattr(main, "validate", lambda p: (False, "build failed: E0308"))
     out = main.run_stage(_envelope(src, dst))
@@ -361,9 +403,7 @@ def test_analyzer_hints_reach_identify_and_plan_order_is_transform_order(
 
     monkeypatch.setattr(claude, "identify_candidates", identify)
     done = []
-    monkeypatch.setattr(
-        claude, "transform_candidate", lambda p, c, m, cfg: done.append(c.function)
-    )
+    monkeypatch.setattr(claude, "transform_candidate", _recorder(done))
     monkeypatch.setattr(main, "validate", lambda p: (True, ""))
 
     out = main.run_stage(_envelope(src, dst))
@@ -402,9 +442,7 @@ def test_every_accepted_candidate_runs_in_plan_order(tmp_path, monkeypatch):
     cands = [main.Candidate("result", "a.rs", f"f{i}", "") for i in range(6)]
     monkeypatch.setattr(claude, "identify_candidates", _plan(*cands))
     done = []
-    monkeypatch.setattr(
-        claude, "transform_candidate", lambda p, c, m, cfg: done.append(c.function)
-    )
+    monkeypatch.setattr(claude, "transform_candidate", _recorder(done))
     monkeypatch.setattr(main, "validate", lambda p: (True, ""))
     out = main.run_stage(_envelope(src, dst))
     assert done == [f"f{i}" for i in range(6)]  # no cap
@@ -421,3 +459,81 @@ def test_plan_with_nothing_accepted_skips_and_keeps_the_plan(tmp_path, monkeypat
     assert out["status"] == "skipped"
     assert out["metadata"]["plan"][0]["decision"] == "decline"
     assert out["metadata"]["plan"][0]["reason"] == "hands out nodes"
+
+
+# --- declines, no-ops and moot candidates -------------------------------------
+
+
+def test_declined_reply_is_undone_and_recorded(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
+
+    def declines(project, *a, **k):
+        _touch(project)  # a stray edit, undone with the decline
+        return "Looked at it.\n`DECLINED: callers hold pointers to the nodes`"
+
+    monkeypatch.setattr(claude, "transform_candidate", declines)
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    out = main.run_stage(_envelope(src, dst))
+    assert out["status"] == "skipped" and not dst.exists()
+    assert out["metadata"]["abstractions_declined"] == [
+        {"kind": "vec", "function": "f", "reason": "callers hold pointers to the nodes"}
+    ]
+    assert "every candidate was declined" in out["metadata"]["reason"]
+
+
+def test_transform_that_changes_nothing_is_declined_not_applied(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    a = main.Candidate("vec", "src/lib.rs", "a", "")
+    b = main.Candidate("result", "src/lib.rs", "b", "")
+    monkeypatch.setattr(claude, "identify_candidates", _plan(a, b))
+
+    def transform(project, cand, manifest, cfg):
+        if cand.function == "a":
+            (project / "Cargo.lock").write_text("# build output\n", encoding="utf-8")
+            return ""  # only Cargo.lock changed: no real edit
+        return _touch(project)
+
+    monkeypatch.setattr(claude, "transform_candidate", transform)
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    out = main.run_stage(_envelope(src, dst))
+    assert out["status"] == "success"
+    assert out["metadata"]["abstractions_applied"] == [
+        {"kind": "result", "function": "b"}
+    ]
+    assert out["metadata"]["abstractions_declined"] == [
+        {"kind": "vec", "function": "a", "reason": "the transform changed nothing"}
+    ]
+
+
+def test_candidate_whose_target_is_gone_is_skipped_without_a_call(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(main, "_present", _real_present)
+    src, dst = _src(tmp_path), tmp_path / "out"
+    (src / "src" / "lib.rs").write_text("fn heap_new() {}\n", encoding="utf-8")
+    gone = main.Candidate("result", "src/lib.rs", "heap_insert", "")
+    kept = main.Candidate("vec", "src/lib.rs", "heap_new", "")
+    monkeypatch.setattr(claude, "identify_candidates", _plan(kept, gone))
+    done: list[str] = []
+    monkeypatch.setattr(claude, "transform_candidate", _recorder(done))
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+    out = main.run_stage(_envelope(src, dst))
+    assert done == ["heap_new"]
+    assert out["metadata"]["abstractions_declined"] == [
+        {
+            "kind": "result",
+            "function": "heap_insert",
+            "reason": "moot: no longer in the crate",
+        }
+    ]
+
+
+def test_present_matches_whole_identifiers_outside_target(tmp_path):
+    crate = _src(tmp_path)
+    (crate / "src" / "lib.rs").write_text("fn heap_insert_all() {}\n", encoding="utf-8")
+    (crate / "target").mkdir()
+    (crate / "target" / "gen.rs").write_text("fn heap_insert() {}\n", encoding="utf-8")
+    assert not _real_present(crate, "heap_insert")
+    assert _real_present(crate, "heap_insert_all")
+    assert _real_present(crate, "list_node_{int,double}")  # not an identifier: try it
