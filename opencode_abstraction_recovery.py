@@ -161,7 +161,7 @@ def _run_opencode(
 _TELEMETRY = Telemetry(
     provider="openai",
     default_model="opencode",
-    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 8, "repair": 2},
+    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 9, "repair": 2},
     extra_usage=("cached_write_tokens", "reasoning_tokens"),
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into

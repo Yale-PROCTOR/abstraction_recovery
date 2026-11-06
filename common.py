@@ -157,14 +157,19 @@ def _target_for(candidate: Candidate) -> str:
     return _module_for(candidate).kind_target[candidate.kind]
 
 
-#: appended to every family's transform prompt: what counts as boundary
-#: ``unsafe``, and the way out when a candidate can't be recovered.
+#: appended to every family's transform prompt: safe Rust inside, ``unsafe``
+#: only at the public API, and the way out when a candidate can't be recovered.
 #: ``decline_reason`` reads the decline line back from the reply.
 _BOUNDARY = """\
-- Boundary `unsafe` is allowed: calling a function pointer the C caller supplied
-  (a comparator, a hash or free callback) and reading or writing through a
-  pointer the caller passed in. Keep it in small helpers (an `Ord` impl, a
-  closure) so the recovered structure itself is safe.
+- SAFE INSIDE, UNSAFE ONLY AT THE API. The public API functions keep their C
+  signatures, so they are the one place raw pointers are handled: check for null
+  there, turn each pointer into a reference or value once, and call safe code.
+  Every other function you write or change -- internal helpers, and the logic you
+  move out of a public function -- is safe Rust: it takes references (`&T`,
+  `&mut T`), slices and owned values, not raw pointers, and is not an
+  `unsafe fn`. The only other `unsafe` allowed is calling a function pointer the
+  C caller supplied (a comparator, a hash or free callback); wrap it in one small
+  helper (an `Ord` impl, a closure).
 """
 _DECLINE_AGENTIC = (
     _BOUNDARY

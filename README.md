@@ -67,6 +67,11 @@ and `llm` follow the same identify → transform → validate → repair flow):
    **only** that data structure's definition and its uses — other code is
    left untouched even if unidiomatic or unsafe (those belong to other
    stages, and it keeps each stage's metric delta cleanly attributable).
+   Every transform follows one rule on `unsafe`: internal code is safe Rust
+   that takes references, slices and owned values. Raw pointers are handled
+   only in the public API functions, whose C signatures can't change; they
+   check for null, convert once and call the safe code. Calling a C callback
+   the caller supplied is the only other `unsafe`.
    Consecutive `result` or `option` candidates in the same file (up to
    `batch_size`) are transformed in one call, which costs less than a call
    each and lets `?` carry errors between them; the model declines a member
