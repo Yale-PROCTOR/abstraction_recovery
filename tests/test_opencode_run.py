@@ -3,7 +3,8 @@
 Covered:
 - a run that fails because parallel runs raced to create OpenCode's database
   is retried, and the retry's output is used;
-- any other failure is reported at once, without a retry.
+- any other failure is reported at once, without a retry, with the provider's
+  error message when the output has one.
 
 NOT covered (by design): the real CLI; `subprocess.run` and `time.sleep` are
 stubbed."""
@@ -44,3 +45,14 @@ def test_other_failures_are_not_retried(tmp_path, monkeypatch):
     with pytest.raises(oc.OpencodeError, match="invalid API key"):
         oc._run_opencode("p", tmp_path, model="openai/gpt-5.6", timeout=10)
     assert len(calls) == 1
+
+
+def test_api_error_message_is_reported_not_the_header_dump(tmp_path, monkeypatch):
+    err = (
+        'Error: {"statusCode":429,"message":"You have no credits remaining."}'
+        + ',"responseHeaders":{"x-request-id":"req_1"' * 50
+    )
+    _stub(monkeypatch, [(1, "", err)])
+    with pytest.raises(oc.OpencodeError) as exc:
+        oc._run_opencode("p", tmp_path, model="openai/gpt-5.6", timeout=10)
+    assert str(exc.value) == "opencode exited 1: You have no credits remaining."

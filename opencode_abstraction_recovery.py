@@ -22,6 +22,7 @@ Model id is OpenCode's ``provider/model`` form; ``config.model`` (or
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -79,6 +80,18 @@ def _model(config: dict[str, Any]) -> str:
     return m if "/" in m else f"openai/{m}"
 
 
+#: the provider's error text in OpenCode's output, e.g. an API error body
+_API_MESSAGE = re.compile(r'"message":\s*"((?:[^"\\]|\\.){1,500})"')
+
+
+def _api_error(err: str) -> str:
+    """The part of a failed run's output that says why: the provider's error
+    messages when there are any (they sit before a long dump of response
+    headers), else the output's tail."""
+    found = list(dict.fromkeys(_API_MESSAGE.findall(err)))
+    return "; ".join(found) if found else err[-1000:]
+
+
 def _run_opencode(
     prompt: str,
     cwd: Path,
@@ -120,9 +133,8 @@ def _run_opencode(
         if attempt < _DB_RACE_RETRIES:
             time.sleep(5 * (attempt + 1))
     if proc.returncode != 0:
-        raise OpencodeError(
-            f"opencode exited {proc.returncode}: {(proc.stderr or proc.stdout)[-1000:]}"
-        )
+        err = proc.stderr or proc.stdout or ""
+        raise OpencodeError(f"opencode exited {proc.returncode}: {_api_error(err)}")
 
     texts: list[str] = []
     for line in (proc.stdout or "").splitlines():
