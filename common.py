@@ -63,7 +63,7 @@ ALL_KINDS: frozenset[str] = base.active_kinds(list(REGISTRY))
 #: bump when any family's prompt wording changes. v10 and earlier were a single
 #: monolithic prompt; v11 is the same content assembled from the modular registry;
 #: v12 takes the analyzer candidates as hints and returns an ordered plan.
-IDENTIFY_VERSION = 13
+IDENTIFY_VERSION = 14
 
 #: default (all-families) identify prompt with no analyzer hints. Config-scoped
 #: assembly is ``identify_prompt()``.
@@ -79,12 +79,54 @@ array, accepted or declined, with its file, function and kind exactly as given.
 """
 
 
-def identify_prompt(config: dict[str, Any], hints: list[Candidate]) -> str:
-    """The identify prompt for this run: assembled from the active families, with
-    the analyzer candidates listed as ``hints``. Backends call this instead of
-    using ``IDENTIFY_PROMPT`` directly, so ``config.abstractions`` narrows what the
-    model is asked to look for."""
-    template = base.build_identify_template(active_modules(config)).format()
+def contract(manifest: dict[str, Any] | None) -> str:
+    """What the crate promises to the outside, from its ``proctor.toml``: an
+    executable promises only its observable behavior, and a library only its
+    ``api_functions``. Without this, every ``extern "C"`` function CRAT emitted
+    looks like public API, and in-crate helpers and node types are treated as
+    pinned. Empty when the manifest doesn't say."""
+    kind = (manifest or {}).get("target_kind")
+    if kind == "executable":
+        return _CONTRACT_EXECUTABLE
+    api = (manifest or {}).get("api_functions")
+    if kind == "library" and api:
+        return _CONTRACT_LIBRARY.format(api=", ".join(f"`{f}`" for f in api))
+    return ""
+
+
+_CONTRACT_EXECUTABLE = """\
+CONTRACT. This crate is a PROGRAM: tests run it and check only what it reads,
+prints and returns. No function is called from outside the crate, so no
+`extern "C"` / `#[no_mangle]` signature, struct layout or node representation is
+public. Wherever the rules below say the public API or the `extern "C"` boundary,
+read: the program's observable behavior. Every caller is in this crate and may be
+rewritten.
+
+"""
+
+_CONTRACT_LIBRARY = """\
+CONTRACT. This crate is a LIBRARY. Its public API is exactly these functions:
+{api}. They keep their signatures, linkage and observable results. Wherever the
+rules below say the public API or the `extern "C"` boundary, they mean these
+functions only. Any other function is internal: its callers are all in this crate,
+so it may change its signature (for example, to return a `Result`).
+
+"""
+
+
+def identify_prompt(
+    config: dict[str, Any],
+    hints: list[Candidate],
+    manifest: dict[str, Any] | None = None,
+) -> str:
+    """The identify prompt for this run: the crate's contract, then the active
+    families, with the analyzer candidates listed as ``hints``. Backends call this
+    instead of using ``IDENTIFY_PROMPT`` directly, so ``config.abstractions``
+    narrows what the model is asked to look for."""
+    template = (
+        contract(manifest)
+        + base.build_identify_template(active_modules(config)).format()
+    )
     block = ""
     if hints:
         rows = "".join(
@@ -199,24 +241,31 @@ any that doesn't fit unchanged.
 """
 
 
-def agentic_transform_prompt(candidate: Candidate) -> str:
-    """The agentic (claude/opencode) transform prompt for a candidate, from the
-    family that owns its kind, with the shared decline rule."""
+def agentic_transform_prompt(
+    candidate: Candidate, manifest: dict[str, Any] | None = None
+) -> str:
+    """The agentic (claude/opencode) transform prompt for a candidate: the
+    crate's contract, then the prompt of the family that owns its kind, with the
+    shared decline rule."""
     mod = _module_for(candidate)
     batch = _BATCH_AGENTIC if _is_batch(candidate) else ""
-    return (mod.transform_agentic + batch + _DECLINE_AGENTIC).format(
+    return contract(manifest) + (
+        mod.transform_agentic + batch + _DECLINE_AGENTIC
+    ).format(
         function=candidate.function, file=candidate.file, target=_target_for(candidate)
     )
 
 
-def single_transform_prompt(candidate: Candidate, content: str) -> str | None:
+def single_transform_prompt(
+    candidate: Candidate, content: str, manifest: dict[str, Any] | None = None
+) -> str | None:
     """The single-shot (llm) transform prompt for a candidate, or None if the
     owning family is agentic-only (a whole-crate migration, e.g. tagged_union)."""
     mod = _module_for(candidate)
     if mod.transform_single is None:
         return None
     batch = _BATCH_SINGLE if _is_batch(candidate) else ""
-    return (mod.transform_single + batch + _DECLINE_SINGLE).format(
+    return contract(manifest) + (mod.transform_single + batch + _DECLINE_SINGLE).format(
         function=candidate.function,
         file=candidate.file,
         target=_target_for(candidate),

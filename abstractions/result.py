@@ -52,6 +52,13 @@ Rules:
   convert to the raw pointer / null at the boundary.
 - The public `extern "C"` / `#[no_mangle]` signature and the observable return
   values do NOT change.
+- Shape: move the logic into a PRIVATE function that returns `Result<T, E>` /
+  `Option<T>`, and make the public function a one-line wrapper that converts it
+  back. Rust callers in this crate call the private function and use `?`, not the
+  public one. An internal function (one that isn't public API) can simply return
+  `Result` itself. Do NOT wrap a body in an immediately-called closure
+  (`(|| {{ ... }})()`), and write guards as `if bad {{ return Err(e); }}`, not
+  `cond.then_some(()).ok_or(e)?`.
 - Introduce NO new `unsafe` beyond the `extern "C"` boundary; prefer `?` and safe
   combinators (`ok_or`, `map`, `and_then`) over manual branching.
 - Change ONLY this function and the private helpers it owns; leave unrelated code
@@ -71,6 +78,13 @@ Rules:
   the EXACT C code at the boundary. Nullable `*mut` returns + null checks: use
   `Option` internally, convert to raw/null at the boundary.
 - The public `extern "C"` signature and observable return values do NOT change.
+- Shape: move the logic into a PRIVATE function that returns `Result<T, E>` /
+  `Option<T>`, and make the public function a one-line wrapper that converts it
+  back. Rust callers in this crate call the private function and use `?`, not the
+  public one. An internal function (one that isn't public API) can simply return
+  `Result` itself. Do NOT wrap a body in an immediately-called closure
+  (`(|| {{ ... }})()`), and write guards as `if bad {{ return Err(e); }}`, not
+  `cond.then_some(()).ok_or(e)?`.
 - No new `unsafe` beyond the boundary; prefer `?` / safe combinators.
 - Change ONLY this function and its private helpers.
 - The file MUST still compile as part of the crate.

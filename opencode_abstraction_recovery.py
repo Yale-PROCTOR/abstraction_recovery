@@ -149,7 +149,7 @@ def _run_opencode(
 _TELEMETRY = Telemetry(
     provider="openai",
     default_model="opencode",
-    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 6, "repair": 2},
+    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 7, "repair": 2},
     extra_usage=("cached_write_tokens", "reasoning_tokens"),
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
@@ -193,7 +193,7 @@ def identify_candidates(
     hints: list[Candidate],
 ) -> Plan:
     model = _model(config)
-    prompt = identify_prompt(config, hints)
+    prompt = identify_prompt(config, hints, manifest)
     text = _run_opencode(prompt, project, model=model, timeout=300)
     _account("identify", model)
     return plan_from_json(text, hints)
@@ -206,7 +206,7 @@ def transform_candidate(
     config: dict[str, Any],
 ) -> str:
     model = _model(config)
-    prompt = agentic_transform_prompt(candidate)
+    prompt = agentic_transform_prompt(candidate, manifest)
     text = _run_opencode(prompt, project, model=model, timeout=900)
     _account("transform", model)
     return text

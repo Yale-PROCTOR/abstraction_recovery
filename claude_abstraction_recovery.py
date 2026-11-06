@@ -107,7 +107,7 @@ def _run_claude(
 _TELEMETRY = Telemetry(
     provider="anthropic",
     default_model="claude-code",
-    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 6, "repair": 2},
+    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 7, "repair": 2},
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
 _TURNS: dict[str, int] = {"n": 0}  # agent turn count (claude-specific metadata)
@@ -154,7 +154,7 @@ def identify_candidates(
     config: dict[str, Any],
     hints: list[Candidate],
 ) -> Plan:
-    prompt = identify_prompt(config, hints)
+    prompt = identify_prompt(config, hints, manifest)
     result = _run_claude(
         prompt, project, allowed_tools=_READ_TOOLS, max_turns=8, timeout=300
     )
@@ -168,7 +168,7 @@ def transform_candidate(
     manifest: dict[str, Any],
     config: dict[str, Any],
 ) -> str:
-    prompt = agentic_transform_prompt(candidate)
+    prompt = agentic_transform_prompt(candidate, manifest)
     result = _run_claude(
         prompt, project, allowed_tools=_EDIT_TOOLS, max_turns=30, timeout=900
     )

@@ -55,6 +55,8 @@ Rules:
 - Preserve observable behavior; introduce NO new `unsafe` beyond the `extern "C"`
   boundary.
 - This touches every copy and its callers; grep the crate to find them all.
+- Loops over the old structure are uses of it: rewrite each one to iterate the
+  collection (`for x in &values`), not an index or link walk over its accessors.
 - The crate MUST still compile. Run `cargo build` and fix any errors you introduce
   before finishing.
 """

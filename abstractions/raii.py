@@ -39,8 +39,11 @@ DECLINE when ownership is NOT clear-cut: an INTRUSIVE free (the freed memory is 
 caller's, reached by `container_of`), an allocator / memory pool / arena, or any
 case where the same pointer may be freed on some paths and escape on others (double
 -free / use-after-free risk). An API that also frees single nodes (a remove that
-frees one entry) is NOT ambiguous when every path frees each node exactly once. If
-no disqualifier clearly applies, report it: the build and test vectors check it."""
+frees one entry) is NOT ambiguous when every path frees each node exactly once,
+and a node type the API hands out is still a candidate when only the API allocates
+and frees its nodes; name the functions that free a single node in the reason. A
+type whose fields will all be std collections after an earlier recovery needs no
+`Drop`: decline it as subsumed. If no disqualifier clearly applies, report it."""
 
 # One agentic template for both kinds; it branches on {target} (Drop vs Rc). Takes
 # {function} {file} {target}; no single-shot variant (ownership is whole-crate).
@@ -55,6 +58,16 @@ If `{target}` is `Drop`:
   `unsafe {{ drop(Box::from_raw(p)) }}` (free the owned boxes/collections via `Drop`).
 - DELETE the now-redundant INTERNAL manual `free` calls and the `goto cleanup` /
   error-cleanup boilerplate that `Drop` subsumes.
+- Keep the allocator. Memory that was allocated through caller-supplied
+  functions (a config's `mem_alloc` / `mem_calloc` / `mem_free`) stays allocated
+  and freed through them, the type itself included: `Drop` calls the stored free
+  function, and the type is NOT moved to `Box`. Use `Box` only for memory that
+  was allocated with plain `malloc` / `calloc`.
+- If the type links to further nodes and some functions free a SINGLE node (a
+  remove, an iterator remove), clear that node's link before dropping it, so
+  `Drop` frees only that node. Check every function that frees one.
+- If every field the type owns is already a std collection or another `Drop`
+  type, it needs no `Drop` of its own: change nothing and decline as moot.
 
 If `{target}` is `Rc`:
 - Replace the hand-rolled reference count (inc / dec and the free-at-zero) with

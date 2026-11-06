@@ -36,6 +36,11 @@ and `llm` follow the same identify → transform → validate → repair flow):
 1. **Analyze** — each active family's symbolic detector scans the crate and
    lists every place its idiom occurs, with no limit. These are hints for the
    next step, not decisions.
+   Every prompt starts with the crate's **contract**, from `proctor.toml`. An
+   executable (`target_kind = "executable"`) promises only what it reads,
+   prints and returns, so no function signature, struct layout or node type is
+   public. A library promises exactly its `api_functions`; any other function,
+   even one CRAT marked `extern "C"`, is internal and may change its signature.
 2. **Plan** — runs `claude` (read-only) to survey the crate, with the detector
    hints in the prompt. It judges every candidate, its own finds and every
    hint, against the families' tests and accepts or declines each one with a

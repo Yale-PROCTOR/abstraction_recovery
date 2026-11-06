@@ -60,7 +60,7 @@ _TELEMETRY = Telemetry(
     default_model=_DEFAULT_MODEL,
     prompt_versions={
         "identify": IDENTIFY_VERSION,
-        "transform": 4,
+        "transform": 5,
         "repair": 1,
         "refine": 1,
     },
@@ -253,7 +253,11 @@ def identify_candidates(
         parts.append(chunk)
         used += len(chunk)
 
-    user = identify_prompt(config, hints) + "\n\nThe crate's source:\n" + "".join(parts)
+    user = (
+        identify_prompt(config, hints, manifest)
+        + "\n\nThe crate's source:\n"
+        + "".join(parts)
+    )
     reply = _chat(
         "You are a careful Rust code reviewer. Reply with ONLY the requested JSON.",
         user,
@@ -279,7 +283,7 @@ def transform_candidate(
     if not path.is_file():
         raise LlmError(f"candidate file not found: {candidate.file}")
     content = path.read_text(encoding="utf-8", errors="replace")
-    user = single_transform_prompt(candidate, content)
+    user = single_transform_prompt(candidate, content, manifest)
     if user is None:  # agentic-only family without a single-shot prompt
         raise LlmError(
             f"'{candidate.kind}' has no single-shot transform; use an agentic backend"

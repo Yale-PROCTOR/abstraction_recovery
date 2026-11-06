@@ -80,6 +80,8 @@ Rules:
   operations through its SAFE std API. Do not retain raw pointers
   (`*mut`/`*const`), `Box::into_raw`/`from_raw`, or `malloc`/`free` for
   data the collection now owns.
+- Loops over the old structure are uses of it: rewrite each one to iterate the
+  collection (`for x in &values`), not an index or link walk over its accessors.
 - Change ONLY this data structure: its type/definition and the code that
   reads or writes it. Do NOT modify any other code, and do NOT "improve"
   unrelated lines even if they look unidiomatic or unsafe -- leave the rest
@@ -107,6 +109,8 @@ Rules:
   operations through its SAFE std API. Do not retain raw pointers
   (`*mut`/`*const`), `Box::into_raw`/`from_raw`, or `malloc`/`free` for data
   the collection now owns.
+- Loops over the old structure are uses of it: rewrite each one to iterate the
+  collection (`for x in &values`), not an index or link walk over its accessors.
 - Change ONLY this data structure: its type/definition and the code that reads
   or writes it. Do NOT modify unrelated code, and do NOT "improve" unrelated
   lines even if they look unidiomatic or unsafe.

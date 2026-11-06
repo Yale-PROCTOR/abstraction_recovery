@@ -234,3 +234,37 @@ def test_plan_from_json_reads_subsumed_by() -> None:
         [],
     )
     assert plan.declined[0].subsumed_by == "heap_new"
+
+
+def test_contract_comes_from_the_manifest() -> None:
+    exe = common.contract({"target_kind": "executable", "api_functions": []})
+    assert "PROGRAM" in exe
+    lib = common.contract(
+        {"target_kind": "library", "api_functions": ["a_new", "a_free"]}
+    )
+    assert "`a_new`, `a_free`" in lib and "internal" in lib
+    assert common.contract({}) == common.contract(None) == ""
+
+
+def test_every_prompt_leads_with_the_contract() -> None:
+    manifest = {"target_kind": "library", "api_functions": ["f"]}
+    c = Candidate(kind="result", file="a.rs", function="f", description="")
+    for prompt in (
+        common.identify_prompt({}, [], manifest),
+        common.agentic_transform_prompt(c, manifest),
+        common.single_transform_prompt(c, "x", manifest),
+    ):
+        assert prompt is not None and prompt.startswith(
+            "CONTRACT. This crate is a LIBRARY"
+        )
+    assert not common.agentic_transform_prompt(c).startswith("CONTRACT")
+
+
+def test_family_rules_render() -> None:
+    res = Candidate(kind="result", file="a.rs", function="f", description="")
+    assert "`(|| { ... })()`" in common.agentic_transform_prompt(res)
+    drop = Candidate(kind="drop", file="a.rs", function="f", description="")
+    text = common.agentic_transform_prompt(drop)
+    assert "NOT moved to `Box`" in text and "clear that node's link" in text
+    vec = Candidate(kind="vec", file="a.rs", function="f", description="")
+    assert "rewrite each one to iterate" in common.agentic_transform_prompt(vec)
