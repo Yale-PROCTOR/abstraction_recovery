@@ -5,7 +5,7 @@ description = "Replace C-idiom data structures with idiomatic Rust abstractions 
 exec = ["python3", "main.py"]
 
 [requires]
-c_project = "optional"       # original C source, useful as prompt reference
+c_project = "optional"       # original C source; not read at present
 rust_project = "required"    # crat output, carrying proctor.toml
 test_package = "optional"    # internal validate is `cargo build`; vectors run at pipeline level
 
