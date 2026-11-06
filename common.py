@@ -319,6 +319,14 @@ def plan_from_json(text: str, hints: list[Candidate]) -> Plan:
     return plan
 
 
+def call_timeout(config: dict[str, Any], step: str, default: int) -> int:
+    """Seconds one backend call for ``step`` may take: ``identify_timeout_s`` for
+    the plan call, ``transform_timeout_s`` for transform and repair calls, else
+    the backend's ``default``. A slower model needs more than the defaults."""
+    key = "identify_timeout_s" if step == "identify" else "transform_timeout_s"
+    return int(config.get(key) or default)
+
+
 def validate(project: Path) -> tuple[bool, str]:
     """Minimal internal check: the transformed crate must compile.
 

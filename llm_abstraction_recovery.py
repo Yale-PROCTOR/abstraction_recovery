@@ -35,6 +35,7 @@ from common import (
     Candidate,
     Plan,
     decline_reason,
+    call_timeout,
     identify_prompt,
     plan_from_json,
     single_transform_prompt,
@@ -263,6 +264,7 @@ def identify_candidates(
         user,
         kind="identify",
         config=config,
+        timeout=call_timeout(config, "identify", 300),
     )
     return plan_from_json(reply, hints)
 
@@ -288,7 +290,13 @@ def transform_candidate(
         raise LlmError(
             f"'{candidate.kind}' has no single-shot transform; use an agentic backend"
         )
-    reply = _chat(_TRANSFORM_SYS, user, kind="transform", config=config, timeout=600)
+    reply = _chat(
+        _TRANSFORM_SYS,
+        user,
+        kind="transform",
+        config=config,
+        timeout=call_timeout(config, "transform", 600),
+    )
     if decline_reason(reply) is None:
         path.write_text(_extract_code(reply) + "\n", encoding="utf-8")
     return reply
@@ -312,7 +320,7 @@ def repair_candidate(
         ),
         kind="repair",
         config=config,
-        timeout=600,
+        timeout=call_timeout(config, "transform", 600),
     )
     path.write_text(_extract_code(reply) + "\n", encoding="utf-8")
 
@@ -338,6 +346,6 @@ def refine_candidate(
         ),
         kind="refine",
         config=config,
-        timeout=600,
+        timeout=call_timeout(config, "transform", 600),
     )
     path.write_text(_extract_code(reply) + "\n", encoding="utf-8")

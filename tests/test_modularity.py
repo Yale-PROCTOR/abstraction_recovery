@@ -302,3 +302,11 @@ def test_a_new_rule_reaches_every_transform_prompt(monkeypatch) -> None:
     for kind in ("vec", "tagged_union", "result", "drop", "generic"):
         c = Candidate(kind=kind, file="a.rs", function="f", description="")
         assert "- Keep `f` short." in common.agentic_transform_prompt(c)
+
+
+def test_call_timeouts_come_from_config_or_the_backend_default() -> None:
+    assert common.call_timeout({}, "identify", 300) == 300
+    cfg = {"identify_timeout_s": 1800, "transform_timeout_s": 2400}
+    assert common.call_timeout(cfg, "identify", 300) == 1800
+    assert common.call_timeout(cfg, "transform", 900) == 2400
+    assert common.call_timeout(cfg, "repair", 900) == 2400

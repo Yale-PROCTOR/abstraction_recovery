@@ -28,6 +28,7 @@ from common import (
     Candidate,
     Plan,
     agentic_transform_prompt,
+    call_timeout,
     identify_prompt,
     plan_from_json,
 )
@@ -156,7 +157,11 @@ def identify_candidates(
 ) -> Plan:
     prompt = identify_prompt(config, hints, manifest)
     result = _run_claude(
-        prompt, project, allowed_tools=_READ_TOOLS, max_turns=8, timeout=300
+        prompt,
+        project,
+        allowed_tools=_READ_TOOLS,
+        max_turns=8,
+        timeout=call_timeout(config, "identify", 300),
     )
     text = _account("identify", prompt, result)
     return plan_from_json(text, hints)
@@ -170,7 +175,11 @@ def transform_candidate(
 ) -> str:
     prompt = agentic_transform_prompt(candidate, manifest)
     result = _run_claude(
-        prompt, project, allowed_tools=_EDIT_TOOLS, max_turns=30, timeout=900
+        prompt,
+        project,
+        allowed_tools=_EDIT_TOOLS,
+        max_turns=30,
+        timeout=call_timeout(config, "transform", 900),
     )
     return _account("transform", prompt, result)
 
@@ -182,6 +191,10 @@ def repair_candidate(
         function=candidate.function, file=candidate.file, errors=errors[-3000:]
     )
     result = _run_claude(
-        prompt, project, allowed_tools=_EDIT_TOOLS, max_turns=30, timeout=900
+        prompt,
+        project,
+        allowed_tools=_EDIT_TOOLS,
+        max_turns=30,
+        timeout=call_timeout(config, "transform", 900),
     )
     _account("repair", prompt, result)

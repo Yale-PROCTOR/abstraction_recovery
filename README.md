@@ -148,6 +148,8 @@ behind every refine and whether it was kept or undone.
 | `abstractions` | all | families to look for: subset of `containers`, `enums`, `result`, `raii`, `generics` |
 | `symbolic` | `true` | run the families' symbolic detectors (per family: `symbolic_<family>`) |
 | `max_repair_iterations` | `3` | repair attempts per candidate |
+| `identify_timeout_s` | `300` | seconds the plan call may take; a slower model needs more |
+| `transform_timeout_s` | `900` (`llm`: `600`) | seconds one transform or repair call may take |
 | `batch_size` | `8` | most same-file `result`/`option` candidates in one transform call |
 | `quality_gate` | `false` | refine a candidate that builds with a critique from `quality.py` |
 | `max_quality_iterations` | `2` | refine attempts per candidate |

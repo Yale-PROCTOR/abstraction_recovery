@@ -34,6 +34,7 @@ from common import (
     Candidate,
     Plan,
     agentic_transform_prompt,
+    call_timeout,
     identify_prompt,
     plan_from_json,
 )
@@ -206,7 +207,8 @@ def identify_candidates(
 ) -> Plan:
     model = _model(config)
     prompt = identify_prompt(config, hints, manifest)
-    text = _run_opencode(prompt, project, model=model, timeout=300)
+    timeout = call_timeout(config, "identify", 300)
+    text = _run_opencode(prompt, project, model=model, timeout=timeout)
     _account("identify", model)
     return plan_from_json(text, hints)
 
@@ -219,7 +221,8 @@ def transform_candidate(
 ) -> str:
     model = _model(config)
     prompt = agentic_transform_prompt(candidate, manifest)
-    text = _run_opencode(prompt, project, model=model, timeout=900)
+    timeout = call_timeout(config, "transform", 900)
+    text = _run_opencode(prompt, project, model=model, timeout=timeout)
     _account("transform", model)
     return text
 
@@ -231,5 +234,7 @@ def repair_candidate(
     prompt = _REPAIR_PROMPT.format(
         function=candidate.function, file=candidate.file, errors=errors[-3000:]
     )
-    _run_opencode(prompt, project, model=model, timeout=900)
+    _run_opencode(
+        prompt, project, model=model, timeout=call_timeout(config, "repair", 900)
+    )
     _account("repair", model)
