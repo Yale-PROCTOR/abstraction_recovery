@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -43,6 +44,13 @@ from claude_abstraction_recovery import _REPAIR_PROMPT
 
 class OpencodeError(BackendError):
     pass
+
+
+# Parallel runs in a fresh container race to create OpenCode's shared SQLite
+# database; the loser exits with one of these. Retrying after a pause works,
+# because by then the winner has finished creating it.
+_DB_RACE = ("database is locked", "Failed query:")
+_DB_RACE_RETRIES = 3
 
 
 # Sandbox permission config OpenCode reads from the crate dir: allow its tools
@@ -96,14 +104,20 @@ def _run_opencode(
         "--dir",
         str(cwd.resolve()),
     ]
-    try:
-        proc = subprocess.run(
-            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout
-        )
-    except FileNotFoundError as exc:
-        raise OpencodeError("opencode CLI not found on PATH") from exc
-    except subprocess.TimeoutExpired as exc:
-        raise OpencodeError(f"opencode timed out after {timeout}s") from exc
+    for attempt in range(_DB_RACE_RETRIES + 1):
+        try:
+            proc = subprocess.run(
+                cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout
+            )
+        except FileNotFoundError as exc:
+            raise OpencodeError("opencode CLI not found on PATH") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise OpencodeError(f"opencode timed out after {timeout}s") from exc
+        err = proc.stderr or proc.stdout or ""
+        if proc.returncode == 0 or not any(m in err for m in _DB_RACE):
+            break
+        if attempt < _DB_RACE_RETRIES:
+            time.sleep(5 * (attempt + 1))
     if proc.returncode != 0:
         raise OpencodeError(
             f"opencode exited {proc.returncode}: {(proc.stderr or proc.stdout)[-1000:]}"

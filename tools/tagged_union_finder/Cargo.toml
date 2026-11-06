@@ -6,7 +6,7 @@ edition = "2021"
 # Symbolic detector for "fat struct" tagged unions: a struct with an
 # enum-discriminant field (+ per-variant payload fields) that an LLM scan tends
 # to miss in a large crate (the AST/IR node idiom, e.g. chibicc's Node). Purely
-# syntactic (syn), deps match measure_unsafety / recovery_metrics so it builds
+# syntactic (syn), deps match measure_unsafety so it builds
 # offline from the shared cargo cache.
 [dependencies]
 clap = { version = "4.5.37", features = ["derive"] }

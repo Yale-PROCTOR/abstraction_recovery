@@ -28,11 +28,13 @@ import argparse
 import json
 import shutil
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 from typing import Any
 
 import quality
+from abstractions.base import Abstraction, module_for_kind
 from common import (
     SCHEMA_VERSION,
     STAGE_ID,
@@ -71,42 +73,119 @@ def _backend(name: str):
 
 
 def _refine_loop(
-    backend: Any, src: Path, dst: Path, candidate: Candidate, config: dict[str, Any]
-) -> None:
-    """Self-diagnostic quality descent (opt-in via ``quality_gate``): while the
-    symbolic panel flags avoidable unsafe / facade residue in the just-recovered
-    file, re-prompt the backend with a critique and re-validate. Fail-open: a
-    refine that errors or breaks the build reverts to the last building version
-    and stops, so the descent can never sink a valid recovery."""
+    backend: Any, base: Path, dst: Path, candidate: Candidate, config: dict[str, Any]
+) -> list[dict[str, str]]:
+    """Self-diagnostic quality descent (opt-in via ``quality_gate``): while
+    ``quality.assess`` finds problems in the just-recovered crate, re-prompt the
+    backend with its critique and re-validate. ``base`` is the crate as it was
+    before this candidate, so only this candidate's edits are judged.
+
+    Fail-open: a refine that errors or breaks the build is undone (the whole
+    crate, not just the candidate's file, since an agentic backend may edit
+    others) and the loop stops, so the descent never sinks a valid recovery.
+
+    Returns one record per refine attempted: the critique sent, and its
+    ``outcome`` -- ``kept``, ``build_failed`` or ``backend_error`` (both undone)
+    -- so a run shows why it refined and what came of it."""
     max_q = int(config.get("max_quality_iterations", 2))
     threshold = config.get("residual_threshold")
-    scope = config.get("quality_scope", "touched")
-    target_file = dst / candidate.file
     refine = getattr(backend, "refine_candidate", None) or backend.repair_candidate
+    log: list[dict[str, str]] = []
     for _ in range(max_q):
-        report = quality.assess(src, dst, candidate.file, scope=scope)
+        report = quality.assess(base, dst)
         if not report.needs_repair(residual_threshold=threshold):
             break
         critique = report.render_critique()
         if not critique:
             break
-        snapshot = (
-            target_file.read_text(encoding="utf-8", errors="replace")
-            if target_file.is_file()
-            else None
+        record = {"critique": critique[:2000], "outcome": "kept"}
+        log.append(record)
+        with _Snapshot(dst) as snap:
+            try:
+                refine(dst, candidate, critique, config)
+            except BackendError:
+                snap.restore()
+                record["outcome"] = "backend_error"
+                break
+            ok, _detail = validate(dst)
+            if not ok:
+                snap.restore()  # the refine broke the build
+                record["outcome"] = "build_failed"
+                break
+    return log
+
+
+class _Snapshot:
+    """A copy of a crate (without ``target/``) that can be restored in place.
+    Restoring keeps ``target/`` so the next build stays incremental."""
+
+    def __init__(self, crate: Path) -> None:
+        self.crate = crate
+        self._dir = Path(tempfile.mkdtemp(prefix="absrec-snapshot-"))
+        self.copy = self._dir / "crate"
+        shutil.copytree(
+            crate,
+            self.copy,
+            symlinks=True,
+            ignore=lambda d, names: ["target"] if Path(d) == crate else [],
         )
-        try:
-            refine(dst, candidate, critique, config)
-        except BackendError:
-            if snapshot is not None:
-                target_file.write_text(snapshot, encoding="utf-8")
+
+    def restore(self) -> None:
+        for child in self.crate.iterdir():
+            if child.name == "target":
+                continue
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+        shutil.copytree(self.copy, self.crate, symlinks=True, dirs_exist_ok=True)
+
+    def __enter__(self) -> _Snapshot:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        shutil.rmtree(self._dir, ignore_errors=True)
+
+
+def _select_candidates(
+    llm: list[Candidate],
+    symbolic: list[Candidate],
+    active: list[Abstraction],
+    limit: int,
+    symbolic_first: bool,
+) -> list[Candidate]:
+    """Pick up to ``limit`` candidates fairly across families.
+
+    Each family's candidates keep their order (the LLM's ranking, or the
+    analyzer's score), with ``symbolic_first`` deciding whether the analyzer's
+    or the LLM's come first. Then the families take turns: every family's best
+    candidate, then every family's second best, and so on. Within one turn the
+    preferred source goes first, then registry order. Scores can't be compared
+    across families (each analyzer scores on its own scale), so this is what
+    keeps the first registered family from taking every slot."""
+    seen: set[tuple[str, str]] = set()
+    tagged: list[tuple[Candidate, bool]] = []
+    for c, is_symbolic in [(c, True) for c in symbolic] + [(c, False) for c in llm]:
+        if (c.file, c.function) not in seen:  # a duplicate keeps the analyzer's
+            seen.add((c.file, c.function))
+            tagged.append((c, is_symbolic))
+    per_family: dict[str, list[tuple[Candidate, bool]]] = {m.name: [] for m in active}
+    for c, is_symbolic in tagged:
+        fam = module_for_kind(active, c.kind)
+        if fam is not None:
+            per_family[fam.name].append((c, is_symbolic))
+    for items in per_family.values():
+        items.sort(key=lambda t: t[1] != symbolic_first)  # stable: keeps order
+    out: list[Candidate] = []
+    turn = 0
+    while len(out) < limit:
+        this_turn = [items[turn] for items in per_family.values() if len(items) > turn]
+        if not this_turn:
             break
-        ok, _detail = validate(dst)
-        if not ok:
-            # the refine broke the build -> restore the last building version
-            if snapshot is not None:
-                target_file.write_text(snapshot, encoding="utf-8")
-            break
+        this_turn.sort(key=lambda t: t[1] != symbolic_first)
+        out += [c for c, _ in this_turn][: limit - len(out)]
+        turn += 1
+    return out
 
 
 def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
@@ -125,7 +204,8 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     }
 
     candidates: list[Candidate] = []
-    applied: list[dict[str, str]] = []
+    applied: list[dict[str, Any]] = []
+    rejected: list[dict[str, str]] = []
     give_up = ""
     # Which abstraction families to look for (modular; config.abstractions,
     # default all). Narrows the identify prompt (via the backend), the kinds we
@@ -141,21 +221,19 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
         max_candidates = int(config.get("max_candidates", 1))
         # Symbolic DETECTION hints: deterministic candidates each active family's
         # analyzer surfaces that the LLM scan can miss or mis-rank (the big AST
-        # node for enums, the core error-returning API for result, ...). Merge
-        # them with the LLM candidates (dedup by file+function); `symbolic_first`
-        # puts them ahead (an analyzer-focused run), off by default.
+        # node for enums, the core error-returning API for result, ...). They are
+        # merged with the LLM candidates by `_select_candidates`.
         symbolic: list[Candidate] = []
         for m in active:
             analyzer = SYMBOLIC_ANALYZERS.get(m.name)
             if analyzer and _symbolic_enabled(m.name, config):
                 symbolic += analyzer(src, limit=max_candidates)
-        if symbolic:
-            seen = {(c.file, c.function) for c in symbolic}
-            llm = [c for c in candidates if (c.file, c.function) not in seen]
-            first = config.get(
-                "symbolic_first", config.get("tagged_union_first", False)
-            )
-            candidates = (symbolic + llm if first else llm + symbolic)[:max_candidates]
+        first = bool(
+            config.get("symbolic_first", config.get("tagged_union_first", False))
+        )
+        candidates = _select_candidates(
+            candidates, symbolic, active, max_candidates, first
+        )
         if not candidates:
             return {
                 **base,
@@ -174,24 +252,47 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
         # already guards against this; mirror that tolerance here.
         shutil.copytree(src, dst, symlinks=True)
 
+        # Each candidate starts from the crate as the previous ones left it. One
+        # that still doesn't build after its repairs, or crashes the backend, is
+        # undone, so it can't sink the candidates already recovered.
         for candidate in candidates:
-            backend.transform_candidate(dst, candidate, manifest, config)
-            ok, detail = validate(dst)
-            attempts = 0
-            while not ok and attempts < max_repair:
-                backend.repair_candidate(dst, candidate, detail, config)
-                ok, detail = validate(dst)
-                attempts += 1
-            if ok:
-                applied.append({"kind": candidate.kind, "function": candidate.function})
+            with _Snapshot(dst) as snap:
+                try:
+                    backend.transform_candidate(dst, candidate, manifest, config)
+                    ok, detail = validate(dst)
+                    attempts = 0
+                    while not ok and attempts < max_repair:
+                        backend.repair_candidate(dst, candidate, detail, config)
+                        ok, detail = validate(dst)
+                        attempts += 1
+                except BackendError as exc:
+                    ok, detail = False, f"{type(exc).__name__}: {exc}"
+                if not ok:
+                    snap.restore()
+                    rejected.append(
+                        {
+                            "kind": candidate.kind,
+                            "function": candidate.function,
+                            "reason": detail[:300],
+                        }
+                    )
+                    continue
+                entry: dict[str, Any] = {
+                    "kind": candidate.kind,
+                    "function": candidate.function,
+                }
                 if config.get("quality_gate"):
-                    _refine_loop(backend, src, dst, candidate, config)
+                    # Judge this candidate against the crate as it was before
+                    # it, so earlier candidates' edits aren't counted as its own.
+                    log = _refine_loop(backend, snap.copy, dst, candidate, config)
+                    entry["refines"] = sum(r["outcome"] == "kept" for r in log)
+                    entry["refine_log"] = log
+                applied.append(entry)
     except BackendError as exc:
-        # The backend crashed or ran out of budget (claude max_turns, an LLM/API
-        # error, a bad reply). Treat it as a give-up: fall through to the give-up
-        # handling below so we NEVER leave partially-edited, non-building code
-        # behind -- fail-open restores the input crate ("recovery can never sink
-        # a run").
+        # Identify crashed or ran out of budget (an LLM/API error, a bad reply).
+        # Give up: the handling below never leaves partially-edited code behind
+        # -- fail-open forwards the input crate ("recovery can never sink a run").
+        # A crash during one candidate is handled per candidate, above.
         give_up = f"{type(exc).__name__}: {exc}"
 
     if give_up:
@@ -203,7 +304,9 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     shutil.rmtree(dst / "target", ignore_errors=True)
 
     if not ok or not applied:
-        reason = detail or "no candidate transformed cleanly"
+        reason = detail or (
+            rejected[-1]["reason"] if rejected else "no candidate transformed cleanly"
+        )
         # Either way, don't hand a broken crate downstream: drop our output dir
         # so the orchestrator forwards the (validating) input crate.
         shutil.rmtree(dst, ignore_errors=True)
@@ -212,40 +315,46 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                 **base,
                 **backend.tail(),
                 "status": "failure",
-                "metrics": {"candidates": len(candidates), "applied": len(applied)},
+                "metrics": _counts(candidates, applied, rejected),
+                "metadata": {"abstractions_rejected": rejected},
                 "error": f"abstraction recovery did not validate: {reason[:500]}",
             }
         return {
             **base,
             **backend.tail(),
             "status": "skipped",
-            "metrics": {"candidates": len(candidates), "applied": 0},
-            "metadata": {"reason": f"gave up: {reason[:500]}"},
+            "metrics": {**_counts(candidates, applied, rejected), "applied": 0},
+            "metadata": {
+                "reason": f"gave up: {reason[:500]}",
+                "abstractions_rejected": rejected,
+            },
             "error": None,
         }
 
-    # Non-gating quality panel (best-effort; no-op if the tools aren't built).
-    metrics: dict[str, Any] = {"candidates": len(candidates), "applied": len(applied)}
-    metadata: dict[str, Any] = {
-        "abstractions_applied": applied,
-        **backend.extra_metadata(),
-    }
-    try:
-        panel = quality.assess(src, dst, scope=config.get("quality_scope", "touched"))
-        if panel.available:
-            metrics["residual_unsafe"] = panel.residual_unsafe
-            metadata["recovery_quality"] = panel.to_dict()
-    except Exception:
-        pass
-
+    # Only stage facts here: proctor measures the result (unsafe, lines, ABI)
+    # itself after every stage.
     return {
         **base,
         **backend.tail(),
         "status": "success",
         "outputs": {"rust_project": str(dst), "rule_set": None},
-        "metrics": metrics,
-        "metadata": metadata,
+        "metrics": _counts(candidates, applied, rejected),
+        "metadata": {
+            "abstractions_applied": applied,
+            "abstractions_rejected": rejected,
+            **backend.extra_metadata(),
+        },
         "error": None,
+    }
+
+
+def _counts(
+    candidates: list[Candidate], applied: list[Any], rejected: list[Any]
+) -> dict[str, int]:
+    return {
+        "candidates": len(candidates),
+        "applied": len(applied),
+        "rejected": len(rejected),
     }
 
 
