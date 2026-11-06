@@ -66,7 +66,12 @@ and `llm` follow the same identify → transform → validate → repair flow):
    cap, a cost and a time budget bound the loop: before each candidate the
    stage checks that one more, as costly and as slow as the worst so far,
    still fits. When it doesn't, the rest of the plan is listed under
-   `abstractions_not_attempted` with the `budget_stop` reason.
+   `abstractions_not_attempted` with the `budget_stop` reason. After each
+   applied candidate, the crate (without `target/`) is saved under
+   `<artifacts_dir>/checkpoints/NN-<kind>-<function>/` and listed in
+   `metadata.checkpoints`, so the pipeline's gate can verify each step and
+   keep the longest run of steps that doesn't regress. The last checkpoint
+   is the stage's output.
 4. **Validate + repair** — `cargo build`; on failure, feed the compiler
    errors back to `claude` and retry, up to `max_repair_iterations`.
    Candidates are applied one at a time, each starting from the crate the
