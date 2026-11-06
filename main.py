@@ -35,6 +35,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 import tomllib
 from pathlib import Path
 from typing import Any
@@ -159,6 +160,59 @@ class _Snapshot:
         shutil.rmtree(self._dir, ignore_errors=True)
 
 
+#: seconds kept free under the stage timeout for the final build and the output.
+_TIME_MARGIN_S = 300
+
+
+class _Budget:
+    """Cost and time limits on the candidate loop, which has no candidate cap.
+
+    Before each candidate it asks whether one more, as costly and as slow as the
+    worst so far, still fits; a limit that is None never stops the loop.
+    ``spent`` reads the backend's running cost."""
+
+    def __init__(self, max_usd: float | None, max_s: float | None, spent: Any) -> None:
+        self.max_usd, self.max_s, self._spent = max_usd, max_s, spent
+        self._start = time.monotonic()
+        self._worst_usd = self._worst_s = 0.0
+        self._mark = (0.0, 0.0)
+
+    @classmethod
+    def from_envelope(cls, envelope: dict[str, Any], backend: Any) -> _Budget:
+        config = envelope.get("config", {})
+        framework = envelope.get("framework") or {}
+        max_usd = config.get("max_usd", (framework.get("budget") or {}).get("max_usd"))
+        max_s = config.get("time_budget_s")
+        if max_s is None and framework.get("timeout_s"):
+            max_s = max(float(framework["timeout_s"]) - _TIME_MARGIN_S, 0.0)
+
+        def spent() -> float:
+            return float(backend.tail().get("usage", {}).get("cost_usd") or 0.0)
+
+        return cls(
+            None if max_usd is None else float(max_usd),
+            None if max_s is None else float(max_s),
+            spent,
+        )
+
+    def stop_reason(self) -> str | None:
+        """Why the next candidate shouldn't start, or None if it fits."""
+        usd, elapsed = self._spent(), time.monotonic() - self._start
+        if self.max_usd is not None and usd + self._worst_usd > self.max_usd:
+            return f"cost budget: ${usd:.2f} spent of ${self.max_usd:.2f}"
+        if self.max_s is not None and elapsed + self._worst_s > self.max_s:
+            return f"time budget: {elapsed:.0f}s used of {self.max_s:.0f}s"
+        return None
+
+    def begin(self) -> None:
+        self._mark = (self._spent(), time.monotonic())
+
+    def end(self) -> None:
+        usd, t = self._mark
+        self._worst_usd = max(self._worst_usd, self._spent() - usd)
+        self._worst_s = max(self._worst_s, time.monotonic() - t)
+
+
 def _tree(root: Path) -> dict[str, bytes]:
     """Every file under ``root`` except ``target/`` and ``Cargo.lock``, by path."""
     return {
@@ -221,6 +275,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     dst = Path(envelope["outputs"]["rust_project"])
     manifest = tomllib.loads((src / "proctor.toml").read_text(encoding="utf-8"))
     max_repair = int(config.get("max_repair_iterations", 3))
+    budget = _Budget.from_envelope(envelope, backend)
 
     base: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
@@ -234,6 +289,8 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     applied: list[dict[str, Any]] = []
     rejected: list[dict[str, str]] = []
     declined: list[dict[str, str]] = []
+    not_attempted: list[dict[str, str]] = []
+    budget_stop: str | None = None
     give_up = ""
     # Which abstraction families to look for (modular; config.abstractions,
     # default all). Narrows the identify prompt (via the backend), the kinds we
@@ -277,53 +334,67 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
         # undone, so it can't sink the candidates already recovered.
         # A candidate the model declines, or whose transform changes nothing, is
         # recorded as declined, not applied. One whose target an earlier
-        # candidate removed is skipped without a call.
-        for candidate in candidates:
+        # candidate removed is skipped without a call. When the budget runs out,
+        # the rest of the plan is listed as not attempted.
+        for i, candidate in enumerate(candidates):
             where = {"kind": candidate.kind, "function": candidate.function}
+            budget_stop = budget.stop_reason()
+            if budget_stop:
+                not_attempted = [
+                    {"kind": c.kind, "function": c.function} for c in candidates[i:]
+                ]
+                break
             if not _present(dst, candidate.function):
                 declined.append({**where, "reason": "moot: no longer in the crate"})
                 continue
-            with _Snapshot(dst) as snap:
-                try:
-                    reply = backend.transform_candidate(
-                        dst, candidate, manifest, config
-                    )
-                    why = decline_reason(reply or "")
-                    if why is not None or not snap.changed():
-                        snap.restore()  # a decline may still have left edits
-                        declined.append(
-                            {**where, "reason": why or "the transform changed nothing"}
+            budget.begin()  # measures this candidate's cost and time
+            try:
+                with _Snapshot(dst) as snap:
+                    try:
+                        reply = backend.transform_candidate(
+                            dst, candidate, manifest, config
+                        )
+                        why = decline_reason(reply or "")
+                        if why is not None or not snap.changed():
+                            snap.restore()  # a decline may still have left edits
+                            declined.append(
+                                {
+                                    **where,
+                                    "reason": why or "the transform changed nothing",
+                                }
+                            )
+                            continue
+                        ok, detail = validate(dst)
+                        attempts = 0
+                        while not ok and attempts < max_repair:
+                            backend.repair_candidate(dst, candidate, detail, config)
+                            ok, detail = validate(dst)
+                            attempts += 1
+                    except BackendError as exc:
+                        ok, detail = False, f"{type(exc).__name__}: {exc}"
+                    if not ok:
+                        snap.restore()
+                        rejected.append(
+                            {
+                                "kind": candidate.kind,
+                                "function": candidate.function,
+                                "reason": detail[:300],
+                            }
                         )
                         continue
-                    ok, detail = validate(dst)
-                    attempts = 0
-                    while not ok and attempts < max_repair:
-                        backend.repair_candidate(dst, candidate, detail, config)
-                        ok, detail = validate(dst)
-                        attempts += 1
-                except BackendError as exc:
-                    ok, detail = False, f"{type(exc).__name__}: {exc}"
-                if not ok:
-                    snap.restore()
-                    rejected.append(
-                        {
-                            "kind": candidate.kind,
-                            "function": candidate.function,
-                            "reason": detail[:300],
-                        }
-                    )
-                    continue
-                entry: dict[str, Any] = {
-                    "kind": candidate.kind,
-                    "function": candidate.function,
-                }
-                if config.get("quality_gate"):
-                    # Judge this candidate against the crate as it was before
-                    # it, so earlier candidates' edits aren't counted as its own.
-                    log = _refine_loop(backend, snap.copy, dst, candidate, config)
-                    entry["refines"] = sum(r["outcome"] == "kept" for r in log)
-                    entry["refine_log"] = log
-                applied.append(entry)
+                    entry: dict[str, Any] = {
+                        "kind": candidate.kind,
+                        "function": candidate.function,
+                    }
+                    if config.get("quality_gate"):
+                        # Judge this candidate against the crate as it was before
+                        # it, so earlier candidates' edits aren't counted as its own.
+                        log = _refine_loop(backend, snap.copy, dst, candidate, config)
+                        entry["refines"] = sum(r["outcome"] == "kept" for r in log)
+                        entry["refine_log"] = log
+                    applied.append(entry)
+            finally:
+                budget.end()
     except BackendError as exc:
         # Identify crashed or ran out of budget (an LLM/API error, a bad reply).
         # Give up: the handling below never leaves partially-edited code behind
@@ -343,9 +414,12 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
         reason = detail or (
             rejected[-1]["reason"]
             if rejected
-            else "every candidate was declined"
-            if declined
-            else "no candidate transformed cleanly"
+            else budget_stop
+            or (
+                "every candidate was declined"
+                if declined
+                else "no candidate transformed cleanly"
+            )
         )
         # Either way, don't hand a broken crate downstream: drop our output dir
         # so the orchestrator forwards the (validating) input crate.
@@ -359,6 +433,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                 "metadata": {
                     "abstractions_rejected": rejected,
                     "abstractions_declined": declined,
+                    **_budget_meta(not_attempted, budget_stop),
                     "plan": plan_rows,
                 },
                 "error": f"abstraction recovery did not validate: {reason[:500]}",
@@ -375,6 +450,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                 "reason": f"gave up: {reason[:500]}",
                 "abstractions_rejected": rejected,
                 "abstractions_declined": declined,
+                **_budget_meta(not_attempted, budget_stop),
                 "plan": plan_rows,
             },
             "error": None,
@@ -392,11 +468,21 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
             "abstractions_applied": applied,
             "abstractions_rejected": rejected,
             "abstractions_declined": declined,
+            **_budget_meta(not_attempted, budget_stop),
             "plan": plan_rows,
             **backend.extra_metadata(),
         },
         "error": None,
     }
+
+
+def _budget_meta(
+    not_attempted: list[dict[str, str]], stop: str | None
+) -> dict[str, Any]:
+    """The candidates the budget left unattempted, and why, when it stopped."""
+    if not stop:
+        return {}
+    return {"abstractions_not_attempted": not_attempted, "budget_stop": stop}
 
 
 def _counts(
