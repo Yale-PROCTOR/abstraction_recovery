@@ -33,27 +33,23 @@ Given a translated Rust crate (crat output, carrying `proctor.toml`), the
 stage runs the steps below (the default `claude` backend is shown; `opencode`
 and `llm` follow the same identify → transform → validate → repair flow):
 
-1. **Identify** — runs `claude` (read-only) to survey the crate for a
-   minimal set of well-contained hand-written data structures (from the
-   table above) that a Rust std collection could replace without changing
-   the crate's `extern "C"` API. It is a **strict judge** and rejects a
-   candidate when the swap wouldn't be clean: no faithful std match (Bloom
-   filter, memory pool/arena, intrusive/self-referential structure); an API
-   that hands out **pointers into internal nodes** (`*mut Node`, `->next`)
-   or **exposes the raw backing store** (a `get_buffer`/`*_raw` accessor, or
-   an opaque type with only `struct_size` + a thin op set — the harness then
-   reads its exact buffer/indices/capacity, which a std collection lays out
-   differently); or a structure spread across several files. Each surviving
-   candidate carries the target `kind` (`vec`, `vecdeque`, `hashmap`, …).
-   Returns a JSON candidate list (`[]` when nothing qualifies).
-2. **Choose candidates** — the LLM's candidates and each family's symbolic
-   detector hints are merged (a duplicate keeps the detector's version), and up
-   to `max_candidates` are picked. Families take turns: every family's best
-   candidate first, then every family's second best, and so on. Detector scores
-   are on different scales for each family, so they can't be compared directly;
-   taking turns keeps the first family in the registry from taking every slot.
-   `symbolic_first` decides whether a detector's candidate or the LLM's comes
-   first within a family and within a turn.
+1. **Analyze** — each active family's symbolic detector scans the crate and
+   lists every place its idiom occurs, with no limit. These are hints for the
+   next step, not decisions.
+2. **Plan** — runs `claude` (read-only) to survey the crate, with the detector
+   hints in the prompt. It judges every candidate, its own finds and every
+   hint, against the families' tests and accepts or declines each one with a
+   one-line reason. It is a **strict judge**: it declines a candidate when the
+   swap wouldn't be clean, such as no faithful std match (Bloom filter, memory
+   pool/arena, intrusive structure), an API that hands out **pointers into
+   internal nodes** (`*mut Node`, `->next`) or **exposes the raw backing
+   store** (a `get_buffer`/`*_raw` accessor), or a candidate another one makes
+   moot. The accepted candidates come back in the order to apply them:
+   structure-level recoveries (containers, `tagged_union`, `generic`) before
+   function-level ones (`result`, `option`, `drop`, `rc`), then by impact.
+   Every candidate goes forward in that order; there is no candidate cap. The
+   whole plan, declines and hints the reply left out included, is recorded as
+   `plan` in the output metadata.
 3. **Transform** — for each candidate, runs `claude` (may edit files and
    run `cargo`) to back the structure with its target collection
    (`Vec`/`VecDeque`/`HashMap`/…), **preserving the exact signatures and
@@ -98,7 +94,8 @@ Invoked as `python3 main.py --input <envelope.json> --output <out.json>`.
 | `test_package` | optional |
 
 Produces `rust_project`. Self-reports `models`, `usage`, and `prompts`, the
-counts `candidates` / `applied` / `rejected`, and which candidates were
+counts `candidates` / `applied` / `rejected`, the `plan` (every candidate with
+its `source`, `decision` and `reason`), and which candidates were
 `abstractions_applied` and `abstractions_rejected` (with the reason). With
 `quality_gate`, each applied candidate also lists its `refine_log`: the critique
 behind every refine and whether it was kept or undone.
@@ -109,9 +106,7 @@ behind every refine and whether it was kept or undone.
 |---|---|---|
 | `backend` | `"claude"` | identify/transform/repair engine: `claude` \| `opencode` \| `llm` |
 | `abstractions` | all | families to look for: subset of `containers`, `enums`, `result`, `raii`, `generics` |
-| `max_candidates` | `1` | max idioms to attempt; families take turns filling the slots |
 | `symbolic` | `true` | run the families' symbolic detectors (per family: `symbolic_<family>`) |
-| `symbolic_first` | `false` | prefer a detector's candidate over the LLM's when both compete for a slot |
 | `max_repair_iterations` | `3` | repair attempts per candidate |
 | `quality_gate` | `false` | refine a candidate that builds with a critique from `quality.py` |
 | `max_quality_iterations` | `2` | refine attempts per candidate |

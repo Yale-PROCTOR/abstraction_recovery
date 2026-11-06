@@ -14,6 +14,5 @@ rust_project = true
 
 [config]
 abstractions = { type = "array", default = ["vec"], doc = "abstraction kinds to attempt" }
-max_candidates = { type = "integer", default = 1, doc = "max data structures to attempt (minimal)" }
 max_repair_iterations = { type = "integer", default = 3, doc = "LLM repair attempts per candidate" }
 on_give_up = { type = "string", default = "skip", doc = "skip = fail-open (forward input unchanged) | fail" }

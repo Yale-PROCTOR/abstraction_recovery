@@ -7,7 +7,7 @@ Covered:
 - transform routing picks the enum prompt for `tagged_union` and the collection
   prompt for a container kind (claude + opencode);
 - the single-shot `llm` backend DECLINES `tagged_union` (whole-crate migration);
-- a symbolic finder's hints merge into the candidate list.
+- a symbolic finder's candidates reach the identify call as hints.
 
 NOT covered (by design): no real CLI/LLM runs — the backend runners are stubbed
 to capture the assembled prompt. Correctness of the actual enum rewrite (the
@@ -25,7 +25,7 @@ import common
 import llm_abstraction_recovery as llm
 import opencode_abstraction_recovery as opencode
 import pytest
-from common import Candidate
+from common import Candidate, Plan
 
 
 def _cand(kind: str) -> Candidate:
@@ -46,9 +46,9 @@ def test_identify_prompt_advertises_tagged_union() -> None:
     assert "enum" in common.IDENTIFY_PROMPT
 
 
-def test_candidates_from_json_parses_tagged_union() -> None:
+def test_plan_from_json_parses_tagged_union() -> None:
     text = '[{"file":"src/node.rs","function":"new_node","kind":"tagged_union","description":"AST"}]'
-    cands = common.candidates_from_json(text, 1)
+    cands = common.plan_from_json(text, []).accepted
     assert len(cands) == 1 and cands[0].kind == "tagged_union"
 
 
@@ -107,17 +107,27 @@ def _project(tmp_path):
     return src, tmp_path / "out"
 
 
-def test_symbolic_tagged_union_merge(tmp_path, monkeypatch) -> None:
-    """The symbolic detector's tagged_union is prioritized with tagged_union_first,
-    and merely merged (behind the container) by default."""
+def test_symbolic_tagged_union_is_a_hint(tmp_path, monkeypatch) -> None:
+    """The symbolic detector's tagged_union reaches identify as a hint, and the
+    plan's order, not the detector's, decides what is transformed first."""
     import main
 
     src, dst = _project(tmp_path)
     container = Candidate(kind="vec", file="a.rs", function="f", description="c")
     tu = Candidate(
-        kind="tagged_union", file="codegen.rs", function="Node", description="tu"
+        kind="tagged_union",
+        file="codegen.rs",
+        function="Node",
+        description="tu",
+        source="analyzer",
     )
-    monkeypatch.setattr(claude, "identify_candidates", lambda *a, **k: [container])
+    seen: dict[str, Any] = {}
+
+    def identify(project, manifest, config, hints):
+        seen["hints"] = hints
+        return Plan(accepted=[tu, container])
+
+    monkeypatch.setattr(claude, "identify_candidates", identify)
     # patch the enums family's analyzer in the shared registry
     monkeypatch.setitem(common.SYMBOLIC_ANALYZERS, "enums", lambda *a, **k: [tu])
     monkeypatch.setattr(main, "validate", lambda p: (True, ""))
@@ -127,18 +137,12 @@ def test_symbolic_tagged_union_merge(tmp_path, monkeypatch) -> None:
     )
 
     # scope to containers+enums so other families' analyzers don't shell on the fixture
-    env = lambda cfg: {  # noqa: E731
-        "inputs": {"rust_project": str(src)},
-        "outputs": {"rust_project": str(dst)},
-        "config": {"abstractions": ["containers", "enums"], **cfg},
-    }
-
-    done.clear()
     main.run_stage(
-        env({"backend": "claude", "tagged_union_first": True, "max_candidates": 1})
+        {
+            "inputs": {"rust_project": str(src)},
+            "outputs": {"rust_project": str(dst)},
+            "config": {"backend": "claude", "abstractions": ["containers", "enums"]},
+        }
     )
-    assert done == ["tagged_union"]  # the big AST wins when prioritized
-
-    done.clear()
-    main.run_stage(env({"backend": "claude", "max_candidates": 1}))
-    assert done == ["vec"]  # default: container first, tagged union capped out
+    assert seen["hints"] == [tu]
+    assert done == ["tagged_union", "vec"]

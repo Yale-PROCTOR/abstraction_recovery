@@ -8,7 +8,7 @@ so it needs only ``OPENAI_API_KEY`` (OpenCode reads it from the env) and no
 Anthropic credits.
 
 Interface ``main.run_stage`` dispatches to:
-    identify_candidates(project, manifest, config) -> list[Candidate]
+    identify_candidates(project, manifest, config, hints) -> Plan
     transform_candidate(project, candidate, manifest, config) -> None   # edits in place
     repair_candidate(project, candidate, errors, config) -> None        # edits in place
     tail() -> dict            # {models, usage, prompts} for the output envelope
@@ -31,9 +31,10 @@ from common import (
     IDENTIFY_VERSION,
     BackendError,
     Candidate,
+    Plan,
     agentic_transform_prompt,
-    candidates_from_json,
     identify_prompt,
+    plan_from_json,
 )
 from telemetry import Telemetry
 
@@ -186,14 +187,16 @@ def extra_metadata() -> dict[str, Any]:
 
 
 def identify_candidates(
-    project: Path, manifest: dict[str, Any], config: dict[str, Any]
-) -> list[Candidate]:
-    limit = int(config.get("max_candidates", 1))
+    project: Path,
+    manifest: dict[str, Any],
+    config: dict[str, Any],
+    hints: list[Candidate],
+) -> Plan:
     model = _model(config)
-    prompt = identify_prompt(config, limit)
+    prompt = identify_prompt(config, hints)
     text = _run_opencode(prompt, project, model=model, timeout=300)
     _account("identify", model)
-    return candidates_from_json(text, limit)
+    return plan_from_json(text, hints)
 
 
 def transform_candidate(

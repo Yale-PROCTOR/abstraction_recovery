@@ -15,8 +15,13 @@ by `config.backend`:
 This module owns only the backend-independent orchestration: fail-open, the
 copy-input -> transform -> validate -> repair loop, and the output envelope.
 
-Contract (docs/stage-contract.md): fail-open. Identify candidates in the INPUT
-project; no candidates -> "skipped" (orchestrator forwards input unchanged).
+Flow: the active families' symbolic analyzers scan the INPUT project; their
+candidates go to the backend's identify call as hints; its reply is a plan
+(every candidate accepted or declined, the accepted ones in the order to
+apply), and the accepted ones are transformed in that order.
+
+Contract (docs/stage-contract.md): fail-open. No accepted candidate ->
+"skipped" (orchestrator forwards input unchanged).
 Otherwise copy input -> output, transform the copy, validate (cargo build) with
 a bounded repair loop; on give-up, `on_give_up` decides skip (default,
 fail-open) vs fail. A backend crash is caught and also fails open.
@@ -34,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 import quality
-from abstractions.base import Abstraction, module_for_kind
+from abstractions.base import Plan
 from common import (
     SCHEMA_VERSION,
     STAGE_ID,
@@ -147,45 +152,37 @@ class _Snapshot:
         shutil.rmtree(self._dir, ignore_errors=True)
 
 
-def _select_candidates(
-    llm: list[Candidate],
-    symbolic: list[Candidate],
-    active: list[Abstraction],
-    limit: int,
-    symbolic_first: bool,
-) -> list[Candidate]:
-    """Pick up to ``limit`` candidates fairly across families.
+def _plan_rows(plan: Plan, inactive: list[Candidate]) -> list[dict[str, str]]:
+    """The identify plan as stage metadata: accepted (in apply order), declined,
+    analyzer hints the reply left out, and candidates of an inactive kind."""
+    groups = [
+        ("accept", plan.accepted),
+        ("decline", plan.declined),
+        ("not addressed", plan.unaddressed),
+        ("kind not active", inactive),
+    ]
+    return [
+        {
+            "kind": c.kind,
+            "file": c.file,
+            "function": c.function,
+            "source": c.source,
+            "decision": decision,
+            "reason": c.reason,
+        }
+        for decision, cands in groups
+        for c in cands
+    ]
 
-    Each family's candidates keep their order (the LLM's ranking, or the
-    analyzer's score), with ``symbolic_first`` deciding whether the analyzer's
-    or the LLM's come first. Then the families take turns: every family's best
-    candidate, then every family's second best, and so on. Within one turn the
-    preferred source goes first, then registry order. Scores can't be compared
-    across families (each analyzer scores on its own scale), so this is what
-    keeps the first registered family from taking every slot."""
-    seen: set[tuple[str, str]] = set()
-    tagged: list[tuple[Candidate, bool]] = []
-    for c, is_symbolic in [(c, True) for c in symbolic] + [(c, False) for c in llm]:
-        if (c.file, c.function) not in seen:  # a duplicate keeps the analyzer's
-            seen.add((c.file, c.function))
-            tagged.append((c, is_symbolic))
-    per_family: dict[str, list[tuple[Candidate, bool]]] = {m.name: [] for m in active}
-    for c, is_symbolic in tagged:
-        fam = module_for_kind(active, c.kind)
-        if fam is not None:
-            per_family[fam.name].append((c, is_symbolic))
-    for items in per_family.values():
-        items.sort(key=lambda t: t[1] != symbolic_first)  # stable: keeps order
-    out: list[Candidate] = []
-    turn = 0
-    while len(out) < limit:
-        this_turn = [items[turn] for items in per_family.values() if len(items) > turn]
-        if not this_turn:
-            break
-        this_turn.sort(key=lambda t: t[1] != symbolic_first)
-        out += [c for c, _ in this_turn][: limit - len(out)]
-        turn += 1
-    return out
+
+def _hints(src: Path, active: list[Any], config: dict[str, Any]) -> list[Candidate]:
+    """Every candidate the active families' symbolic analyzers find, no limit."""
+    hints: list[Candidate] = []
+    for m in active:
+        analyzer = SYMBOLIC_ANALYZERS.get(m.name)
+        if analyzer and _symbolic_enabled(m.name, config):
+            hints += analyzer(src)
+    return hints
 
 
 def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
@@ -204,6 +201,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     }
 
     candidates: list[Candidate] = []
+    plan_rows: list[dict[str, str]] = []
     applied: list[dict[str, Any]] = []
     rejected: list[dict[str, str]] = []
     give_up = ""
@@ -214,33 +212,25 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     active_kinds = {k for m in active for k in m.kinds}
 
     try:
-        candidates = backend.identify_candidates(src, manifest, config)
-        # Drop any candidate whose kind isn't in an active family (the model may
-        # volunteer kinds we didn't ask for).
-        candidates = [c for c in candidates if c.kind in active_kinds]
-        max_candidates = int(config.get("max_candidates", 1))
-        # Symbolic DETECTION hints: deterministic candidates each active family's
-        # analyzer surfaces that the LLM scan can miss or mis-rank (the big AST
-        # node for enums, the core error-returning API for result, ...). They are
-        # merged with the LLM candidates by `_select_candidates`.
-        symbolic: list[Candidate] = []
-        for m in active:
-            analyzer = SYMBOLIC_ANALYZERS.get(m.name)
-            if analyzer and _symbolic_enabled(m.name, config):
-                symbolic += analyzer(src, limit=max_candidates)
-        first = bool(
-            config.get("symbolic_first", config.get("tagged_union_first", False))
-        )
-        candidates = _select_candidates(
-            candidates, symbolic, active, max_candidates, first
-        )
+        # The analyzers surface what an LLM scan misses or mis-ranks (the big
+        # AST node for enums, the core error-returning API for result, ...). The
+        # model sees them as hints and judges them like its own finds.
+        hints = _hints(src, active, config)
+        plan = backend.identify_candidates(src, manifest, config, hints)
+        # The model may volunteer kinds we didn't ask for; record and skip them.
+        candidates = [c for c in plan.accepted if c.kind in active_kinds]
+        inactive = [c for c in plan.accepted if c.kind not in active_kinds]
+        plan_rows = _plan_rows(plan, inactive)
         if not candidates:
             return {
                 **base,
                 **backend.tail(),
                 "status": "skipped",
                 "metrics": {"candidates": 0},
-                "metadata": {"reason": "no candidate abstractions found"},
+                "metadata": {
+                    "reason": "no candidate abstractions found",
+                    "plan": plan_rows,
+                },
                 "error": None,
             }
 
@@ -316,7 +306,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                 **backend.tail(),
                 "status": "failure",
                 "metrics": _counts(candidates, applied, rejected),
-                "metadata": {"abstractions_rejected": rejected},
+                "metadata": {"abstractions_rejected": rejected, "plan": plan_rows},
                 "error": f"abstraction recovery did not validate: {reason[:500]}",
             }
         return {
@@ -327,6 +317,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
             "metadata": {
                 "reason": f"gave up: {reason[:500]}",
                 "abstractions_rejected": rejected,
+                "plan": plan_rows,
             },
             "error": None,
         }
@@ -342,6 +333,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
         "metadata": {
             "abstractions_applied": applied,
             "abstractions_rejected": rejected,
+            "plan": plan_rows,
             **backend.extra_metadata(),
         },
         "error": None,

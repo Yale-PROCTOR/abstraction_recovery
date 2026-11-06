@@ -47,7 +47,7 @@ def test_identify_parses_candidates(tmp_path, monkeypatch):
     reply = '[{"file": "src/list.rs", "function": "l_new", "kind": "vec", "description": "a list"}]'
     monkeypatch.setattr(llm, "_chat", lambda *a, **k: reply)
 
-    cands = llm.identify_candidates(proj, {}, {"max_candidates": 1})
+    cands = llm.identify_candidates(proj, {}, {}, []).accepted
     assert len(cands) == 1
     assert cands[0].file == "src/list.rs" and cands[0].kind == "vec"
 
@@ -55,7 +55,7 @@ def test_identify_parses_candidates(tmp_path, monkeypatch):
 def test_identify_empty_when_no_rs(tmp_path):
     proj = tmp_path / "empty"
     proj.mkdir()
-    assert llm.identify_candidates(proj, {}, {}) == []
+    assert llm.identify_candidates(proj, {}, {}, []).accepted == []
 
 
 def test_transform_writes_rewritten_file(tmp_path, monkeypatch):
