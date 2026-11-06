@@ -77,8 +77,9 @@ class Abstraction:
     # `transform_agentic` for claude/opencode (edit-in-place, run cargo),
     # `transform_single` for the single-shot llm (whole file in/out). Templates
     # take {function} {file} {target} (+ {content} for single); use `{{ }}` for
-    # literal braces. transform_single=None => llm declines this family (e.g. a
-    # whole-crate migration).
+    # literal braces. Each has one `@@RULES@@` line, where the rules shared by
+    # every family go (`rules.py`). transform_single=None => llm declines this
+    # family (e.g. a whole-crate migration).
     transform_agentic: str = ""
     transform_single: str | None = None
 

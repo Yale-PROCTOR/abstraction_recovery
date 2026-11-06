@@ -82,9 +82,9 @@ Rules:
 - Preserve the EXACT public API: every `extern "C"` / `#[no_mangle]` function keeps
   its signature and linkage (the `*_free` symbol stays, now a thin wrapper), and
   observable behavior is unchanged.
-- Introduce NO new `unsafe` beyond the `extern "C"` / `Box::from_raw` boundary.
 - This may touch EVERY site that frees the type; grep the crate for the `*_free` /
   `*_destroy` and the manual count to find them all.
+@@RULES@@
 - The crate MUST still compile. Run `cargo build` and fix any errors you introduce
   before finishing.
 """

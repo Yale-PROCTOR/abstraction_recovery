@@ -22,7 +22,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from abstractions import base, containers, enums, generics, raii, result
+from abstractions import base, containers, enums, generics, raii, result, rules
 from abstractions.base import Abstraction, Candidate, Plan
 from abstractions.base import BackendError as BackendError  # re-export for callers
 
@@ -157,39 +157,6 @@ def _target_for(candidate: Candidate) -> str:
     return _module_for(candidate).kind_target[candidate.kind]
 
 
-#: appended to every family's transform prompt: safe Rust inside, ``unsafe``
-#: only at the public API, and the way out when a candidate can't be recovered.
-#: ``decline_reason`` reads the decline line back from the reply.
-_BOUNDARY = """\
-- SAFE INSIDE, UNSAFE ONLY AT THE API. The public API functions keep their C
-  signatures, so they are the one place raw pointers are handled: check for null
-  there, turn each pointer into a reference or value once, and call safe code.
-  Every other function you write or change -- internal helpers, and the logic you
-  move out of a public function -- is safe Rust: it takes references (`&T`,
-  `&mut T`), slices and owned values, not raw pointers, and is not an
-  `unsafe fn`. The only other `unsafe` allowed is calling a function pointer the
-  C caller supplied (a comparator, a hash or free callback); wrap it in one small
-  helper (an `Ord` impl, a closure).
-"""
-_DECLINE_AGENTIC = (
-    _BOUNDARY
-    + """\
-- Decline only if the recovery can't be done without changing an `extern "C"`
-  signature or the observable behavior, or an earlier recovery already replaced
-  or removed what `{function}` names. A partial recovery beats none. To decline, change NOTHING and end your reply with one line:
-  `DECLINED: <one-line reason>`.
-"""
-)
-_DECLINE_SINGLE = (
-    "\n"
-    + _BOUNDARY
-    + """
-Exception: if the recovery can't be done without changing an `extern "C"`
-signature or the observable behavior, or an earlier recovery already replaced or
-removed what `{function}` names, reply with ONLY one line instead of the file:
-`DECLINED: <one-line reason>`.
-"""
-)
 _DECLINED = re.compile(r"^[\s`*]*DECLINED:\s*(.*?)[\s`*]*$", re.MULTILINE)
 
 
@@ -233,29 +200,17 @@ def _is_batch(candidate: Candidate) -> bool:
     return ", " in candidate.function
 
 
-_BATCH_AGENTIC = """\
-- `{function}` names several functions. Recover each one in this pass, and
-  propagate with `?` where one calls another. Leave any that doesn't fit
-  unchanged and end your reply with one line for each:
-  `DECLINED: <function>: <one-line reason>`.
-"""
-_BATCH_SINGLE = """
-`{function}` names several functions: recover each one in this file, and leave
-any that doesn't fit unchanged.
-"""
-
-
 def agentic_transform_prompt(
     candidate: Candidate, manifest: dict[str, Any] | None = None
 ) -> str:
     """The agentic (claude/opencode) transform prompt for a candidate: the
     crate's contract, then the prompt of the family that owns its kind, with the
-    shared decline rule."""
+    shared rules (``abstractions.rules``) in its ``@@RULES@@`` slot."""
     mod = _module_for(candidate)
-    batch = _BATCH_AGENTIC if _is_batch(candidate) else ""
-    return contract(manifest) + (
-        mod.transform_agentic + batch + _DECLINE_AGENTIC
-    ).format(
+    template = rules.fill(
+        mod.transform_agentic, single=False, batch=_is_batch(candidate)
+    )
+    return contract(manifest) + template.format(
         function=candidate.function, file=candidate.file, target=_target_for(candidate)
     )
 
@@ -263,13 +218,14 @@ def agentic_transform_prompt(
 def single_transform_prompt(
     candidate: Candidate, content: str, manifest: dict[str, Any] | None = None
 ) -> str | None:
-    """The single-shot (llm) transform prompt for a candidate, or None if the
-    owning family is agentic-only (a whole-crate migration, e.g. tagged_union)."""
+    """The single-shot (llm) transform prompt for a candidate, with the shared
+    rules in its ``@@RULES@@`` slot, or None if the owning family is agentic-only
+    (a whole-crate migration, e.g. tagged_union)."""
     mod = _module_for(candidate)
     if mod.transform_single is None:
         return None
-    batch = _BATCH_SINGLE if _is_batch(candidate) else ""
-    return contract(manifest) + (mod.transform_single + batch + _DECLINE_SINGLE).format(
+    template = rules.fill(mod.transform_single, single=True, batch=_is_batch(candidate))
+    return contract(manifest) + template.format(
         function=candidate.function,
         file=candidate.file,
         target=_target_for(candidate),

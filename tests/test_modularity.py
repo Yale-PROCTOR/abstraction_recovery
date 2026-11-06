@@ -20,6 +20,7 @@ import pytest
 import claude_abstraction_recovery as claude
 import common
 import main
+from abstractions import rules
 from common import Candidate, Plan
 
 
@@ -278,3 +279,26 @@ def test_every_transform_keeps_unsafe_at_the_api() -> None:
     assert "SAFE INSIDE, UNSAFE ONLY AT THE API" in (
         common.single_transform_prompt(vec, "x") or ""
     )
+
+
+def test_every_family_template_has_one_rules_slot() -> None:
+    for m in common.REGISTRY:
+        for template in (m.transform_agentic, m.transform_single):
+            if template is not None:
+                assert template.count(rules.SLOT) == 1, m.name
+
+
+def test_rules_render_in_order_and_batch_rules_only_for_batches() -> None:
+    one = rules.render(single=False, batch=False)
+    assert one.index("SAFE INSIDE") < one.index("Decline only if")
+    assert "names several functions" not in one
+    assert "names several functions" in rules.render(single=True, batch=True)
+    assert "instead of the file" in rules.render(single=True, batch=False)
+
+
+def test_a_new_rule_reaches_every_transform_prompt(monkeypatch) -> None:
+    extra = rules.Rule(name="x", agentic="- Keep `{function}` short.\n")
+    monkeypatch.setattr(rules, "RULES", (*rules.RULES, extra))
+    for kind in ("vec", "tagged_union", "result", "drop", "generic"):
+        c = Candidate(kind=kind, file="a.rs", function="f", description="")
+        assert "- Keep `f` short." in common.agentic_transform_prompt(c)

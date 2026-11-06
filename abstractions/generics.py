@@ -52,11 +52,11 @@ Rules:
 - Only unify copies that are genuinely the SAME logic differing by element type; if
   a copy diverges in behavior, leave it alone. Byte-identical duplicates are a
   mechanical dedup handled elsewhere -- here, reconcile the near-duplicates.
-- Preserve observable behavior; introduce NO new `unsafe` beyond the `extern "C"`
-  boundary.
+- Preserve observable behavior.
 - This touches every copy and its callers; grep the crate to find them all.
 - Loops over the old structure are uses of it: rewrite each one to iterate the
   collection (`for x in &values`), not an index or link walk over its accessors.
+@@RULES@@
 - The crate MUST still compile. Run `cargo build` and fix any errors you introduce
   before finishing.
 """

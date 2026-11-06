@@ -56,13 +56,15 @@ Rules:
   `Option<T>` (safe, per the rule on `unsafe` below), and make the public
   function a thin wrapper that converts it back to the C code. Rust callers in
   this crate call the private function and use `?`, not the public one. An
-  internal function (one that isn't public API) can simply return `Result`. Do NOT wrap a body in an immediately-called closure
-  (`(|| {{ ... }})()`), and write guards as `if bad {{ return Err(e); }}`, not
+  internal function (one that isn't public API) can simply return `Result`.
+  Do NOT wrap a body in an immediately-called closure (`(|| {{ ... }})()`), and
+  write guards as `if bad {{ return Err(e); }}`, not
   `cond.then_some(()).ok_or(e)?`.
-- Introduce NO new `unsafe` beyond the `extern "C"` boundary; prefer `?` and safe
-  combinators (`ok_or`, `map`, `and_then`) over manual branching.
+- Prefer `?` and safe combinators (`ok_or`, `map`, `and_then`) over manual
+  branching.
 - Change ONLY this function and the private helpers it owns; leave unrelated code
   byte-for-byte unchanged, and do not alter any other `extern "C"` signature.
+@@RULES@@
 - The crate MUST still compile. Run `cargo build` and fix any errors you introduce
   before finishing.
 """
@@ -82,11 +84,13 @@ Rules:
   `Option<T>` (safe, per the rule on `unsafe` below), and make the public
   function a thin wrapper that converts it back to the C code. Rust callers in
   this crate call the private function and use `?`, not the public one. An
-  internal function (one that isn't public API) can simply return `Result`. Do NOT wrap a body in an immediately-called closure
-  (`(|| {{ ... }})()`), and write guards as `if bad {{ return Err(e); }}`, not
+  internal function (one that isn't public API) can simply return `Result`.
+  Do NOT wrap a body in an immediately-called closure (`(|| {{ ... }})()`), and
+  write guards as `if bad {{ return Err(e); }}`, not
   `cond.then_some(()).ok_or(e)?`.
-- No new `unsafe` beyond the boundary; prefer `?` / safe combinators.
+- Prefer `?` / safe combinators.
 - Change ONLY this function and its private helpers.
+@@RULES@@
 - The file MUST still compile as part of the crate.
 
 Current contents of `{file}`:

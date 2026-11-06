@@ -67,11 +67,15 @@ and `llm` follow the same identify → transform → validate → repair flow):
    **only** that data structure's definition and its uses — other code is
    left untouched even if unidiomatic or unsafe (those belong to other
    stages, and it keeps each stage's metric delta cleanly attributable).
-   Every transform follows one rule on `unsafe`: internal code is safe Rust
-   that takes references, slices and owned values. Raw pointers are handled
-   only in the public API functions, whose C signatures can't change; they
-   check for null, convert once and call the safe code. Calling a C callback
-   the caller supplied is the only other `unsafe`.
+   Rules that hold for every family live in `abstractions/rules.py`; each
+   family's transform template has a `@@RULES@@` slot they fill, so a new rule
+   is one `Rule` added to `RULES`. One rule covers `unsafe`. In the code a
+   recovery writes or changes, everything is safe Rust except the public API
+   functions, whose C signatures can't change: they check for null, turn
+   pointers into references once and call safe code. The `unsafe` the recovery
+   makes unnecessary is removed, and calling a C callback the caller supplied is
+   the only other `unsafe` allowed. Leftover C2Rust `unsafe` in code the
+   recovery doesn't touch is left alone.
    Consecutive `result` or `option` candidates in the same file (up to
    `batch_size`) are transformed in one call, which costs less than a call
    each and lets `?` carry errors between them; the model declines a member
