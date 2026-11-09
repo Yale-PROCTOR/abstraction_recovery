@@ -50,6 +50,18 @@ SAFE_INSIDE = Rule(
 """,
 )
 
+KEEP_API = Rule(
+    name="keep-api",
+    agentic="""\
+- KEEP THE API, CHANGE THE INSIDE. A type the public API takes or returns keeps
+  its exact C layout, but only at the boundary: each public function converts the
+  C value to the idiomatic type on entry (a `From`/`TryFrom` impl or a small
+  helper) and back on exit, and everything inside works on the idiomatic type.
+  Recover as much of the inside as the API allows; an exposed type is a reason
+  to convert at the boundary, not to stop.
+""",
+)
+
 MEMORY_SAFE = Rule(
     name="memory-safe",
     agentic="""\
@@ -106,7 +118,7 @@ DECLINE = Rule(
 """,
 )
 
-RULES: tuple[Rule, ...] = (SAFE_INSIDE, MEMORY_SAFE, BATCH, DECLINE)
+RULES: tuple[Rule, ...] = (SAFE_INSIDE, KEEP_API, MEMORY_SAFE, BATCH, DECLINE)
 
 #: the line in each family's transform template that the rules replace
 SLOT = "@@RULES@@\n"

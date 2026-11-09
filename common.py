@@ -63,7 +63,7 @@ ALL_KINDS: frozenset[str] = base.active_kinds(list(REGISTRY))
 #: bump when any family's prompt wording changes. v10 and earlier were a single
 #: monolithic prompt; v11 is the same content assembled from the modular registry;
 #: v12 takes the analyzer candidates as hints and returns an ordered plan.
-IDENTIFY_VERSION = 15
+IDENTIFY_VERSION = 16
 
 #: default (all-families) identify prompt with no analyzer hints. Config-scoped
 #: assembly is ``identify_prompt()``.

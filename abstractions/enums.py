@@ -3,8 +3,8 @@ Rust `enum` + `match`.
 
 Unlike a container swap, this replaces the *type itself* and ripples across the
 whole crate, so it is agentic-only (`whole_crate=True` → the single-shot `llm`
-backend declines it). Viable when the tagged type is INTERNAL (not exposed across
-`extern "C"`) — the normal case for an AST/IR/token node in an executable.
+backend declines it). Viable when the tagged type is internal, and also when the
+public API exposes it: the C struct then stays at the boundary and is converted.
 
 The deterministic finders that surface these (``tools/tagged_union_finder``,
 ``tools/void_ptr_finder``) are wired via ``common.find_tagged_unions``; this module
@@ -30,23 +30,21 @@ holding the union of all variants' fields) -- not only an explicit C `union`. It
 recovers to a data-carrying Rust `enum` (one variant per tag, carrying that tag's
 payload) + `match`.
 
-Viability for a tagged union is judged ONLY by `extern "C"` exposure, NOT by
-`pub`. C2Rust marks EVERY field and function `pub`, so `pub` is NOT a public
-contract here and is NOT a reason to decline. Report the tagged union when it is
-INTERNAL: no `extern "C"` / `#[no_mangle]` function takes or returns the type (by
-value or pointer) in its signature. That is the normal case for an AST / IR /
-token node in an executable -- the program is observed only through what it
-prints, so the node type is free to change. DECLINE only if an `extern "C"` /
-`#[no_mangle]` signature actually exposes the type, since a Rust enum cannot
-preserve the fixed C struct layout a C caller would depend on."""
+C2Rust marks EVERY field and function `pub`, so `pub` is NOT a public contract
+here and is NOT a reason to decline. When no public API function takes or returns
+the type, it is free to change (the normal case for an AST / IR / token node in a
+program). When a public function does, the type still recovers: the C struct stays
+at the boundary, the function converts it to the enum on entry and back on exit,
+and everything inside uses the enum. DECLINE only if the conversion cannot round-
+trip: the caller keeps a pointer INTO the type across calls and reads or writes
+its fields directly."""
 
 _IMPACT = """\
 A pervasive tagged union -- e.g. an AST / IR / token node matched on all over the
-crate -- is the HIGHEST-impact recovery there is, far above a small,
-self-contained container (a lone hash map, buffer, or list used in one place). Do
-NOT omit the pervasive structural recovery just because an easier, localized
-container also qualifies: rank the high-impact one first and still report the easy
-ones after."""
+crate -- usually has far more impact than a small, self-contained container (a
+lone hash map, buffer, or list used in one place). Do NOT omit a pervasive
+recovery just because an easier, localized one also qualifies: rank by impact and
+still report the easy ones after."""
 
 # Agentic-only (whole-crate type migration); the single-shot llm backend declines
 # `tagged_union` (transform_single=None + whole_crate=True). Takes {function} {file}.
@@ -70,9 +68,9 @@ Rules:
   discriminant to find them all.
 - Preserve the EXACT public API and observable behavior: every `extern "C"` /
   `#[no_mangle]` function keeps its signature and linkage, and what the program
-  prints / returns is unchanged. The tagged type must stay INTERNAL; if a public
-  signature mentions it, keep a thin boundary conversion rather than exposing the
-  enum across `extern "C"`.
+  prints / returns is unchanged. If a public signature takes or returns the
+  tagged type, keep its C struct in that signature and convert at the boundary;
+  never expose the enum across `extern "C"`.
 - The enum + `match` should remove the raw-pointer / tag casts the old dispatch
   used.
 @@RULES@@

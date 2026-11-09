@@ -139,7 +139,9 @@ DECLINE it if any clearly fails:
      behavior is something no std collection provides.
 
 Do NOT decline merely because a field exposes a pointer/capacity you can sync,
-because you are unsure whether a caller depends on the layout, because the
+because a public function takes or returns the type (keep the C type at the
+boundary and convert it; the inside still recovers), because you are unsure
+whether a caller depends on the layout, because the
 recovery will need `unsafe` at the `extern "C"` boundary (calling a
 caller-supplied C callback, reading a pointer the caller passed in), or because
 the code is unsafe C-idiom. If no disqualifier clearly applies, ACCEPT it: a
@@ -150,19 +152,22 @@ Every accepted candidate is transformed.
 Put the accepted candidates in the ORDER TO APPLY them. Each is applied to the
 crate as the earlier ones left it, so:
 
-  - STRUCTURE FIRST. A recovery that replaces a type -- with a std collection, a
-    data-carrying enum or a generic -- changes the type and the code that touches
-    it; apply these before recoveries that change one function's error handling
-    or one type's cleanup.
+  - HIGHEST IMPACT FIRST. Impact is how much of the crate a recovery changes and
+    how much unsafe pointer code it removes, counting the other candidates it
+    makes unnecessary. A recovery that replaces a type -- with a std collection,
+    a data-carrying enum or a generic -- usually ranks first because it changes
+    every function that touches the type, but rank by impact, not by kind: when
+    two recoveries could replace the same code (a std collection or one generic
+    for duplicated containers), accept the one that removes more and decline the
+    other as subsumed.
   - DECLINE WHAT IS SUBSUMED. If an accepted candidate makes another one moot --
     error handling on a function of a structure you are replacing with a std
     collection, or cleanup of memory that collection will own -- decline the
     moot one and give the subsuming candidate's function in `subsumed_by`. If
     that recovery fails, the moot one is tried after all.
-  - Within the same level, higher IMPACT first -- and "impact" is NOT "easiest".
-    A structure is higher-impact when it PERVADES the crate (its type is threaded
-    through many functions / files) or when recovering it removes the most unsafe
-    pointer code.@@IMPACT@@
+  - "Impact" is NOT "easiest". A structure is higher-impact when it PERVADES the
+    crate (its type is threaded through many functions / files) or when
+    recovering it removes the most unsafe pointer code.@@IMPACT@@
 @@HINTS@@
 Output ONLY a JSON array (no prose): the accepted candidates first, in the order
 to apply them, then the declined ones. Each item:
