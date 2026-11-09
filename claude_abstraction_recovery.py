@@ -108,7 +108,7 @@ def _run_claude(
 _TELEMETRY = Telemetry(
     provider="anthropic",
     default_model="claude-code",
-    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 10, "repair": 2},
+    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 11, "repair": 2},
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
 _TURNS: dict[str, int] = {"n": 0}  # agent turn count (claude-specific metadata)

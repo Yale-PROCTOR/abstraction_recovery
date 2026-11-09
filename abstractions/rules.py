@@ -50,6 +50,27 @@ SAFE_INSIDE = Rule(
 """,
 )
 
+MEMORY_SAFE = Rule(
+    name="memory-safe",
+    agentic="""\
+- NO NEW MEMORY ERRORS. The code you write or change must not free twice, use
+  after free, leak, or mix allocators. Every allocation it touches has exactly
+  one owner and is released exactly once:
+  - Once a Rust type owns a value (`Box`, `Vec`, `String`, a struct whose fields
+    do), its drop releases it: delete the manual `free` of it, and never also
+    `free`, `drop_in_place` or `Box::from_raw` it. `drop_in_place(p)` followed by
+    `Box::from_raw(p)` drops the value twice.
+  - Each pointer from `Box::into_raw` goes back through `Box::from_raw` once, in
+    the one function that releases it. Memory from `malloc`/`calloc`/`strdup` is
+    released with `free`, and memory from `Box`/`Vec` by Rust, never the other.
+  - Nothing reads a value, its fields, or a pointer into it (an element, a node)
+    after it is freed or dropped, and no raw pointer into a `Vec` or `VecDeque` is
+    kept across a call that may move its buffer (`push`, `insert`, `remove`).
+  - Before you finish, follow each allocation in the code you changed from where
+    it is created to where it is released, on the normal and the error paths.
+""",
+)
+
 #: one call for several functions (``common.batch_candidate``); the agentic reply
 #: declines members one by one (``common.declined_members``).
 BATCH = Rule(
@@ -85,7 +106,7 @@ DECLINE = Rule(
 """,
 )
 
-RULES: tuple[Rule, ...] = (SAFE_INSIDE, BATCH, DECLINE)
+RULES: tuple[Rule, ...] = (SAFE_INSIDE, MEMORY_SAFE, BATCH, DECLINE)
 
 #: the line in each family's transform template that the rules replace
 SLOT = "@@RULES@@\n"

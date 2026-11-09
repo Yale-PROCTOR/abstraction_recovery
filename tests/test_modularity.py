@@ -290,7 +290,8 @@ def test_every_family_template_has_one_rules_slot() -> None:
 
 def test_rules_render_in_order_and_batch_rules_only_for_batches() -> None:
     one = rules.render(single=False, batch=False)
-    assert one.index("SAFE INSIDE") < one.index("Decline only if")
+    assert one.index("SAFE INSIDE") < one.index("NO NEW MEMORY ERRORS")
+    assert one.index("NO NEW MEMORY ERRORS") < one.index("Decline only if")
     assert "names several functions" not in one
     assert "names several functions" in rules.render(single=True, batch=True)
     assert "instead of the file" in rules.render(single=True, batch=False)
