@@ -83,6 +83,18 @@ MEMORY_SAFE = Rule(
 """,
 )
 
+C_VARARGS = Rule(
+    name="c-varargs",
+    agentic="""\
+- C VARIADIC CALLS TAKE EXACT C TYPES. A call to a C variadic function
+  (`printf`, `fprintf`, `snprintf`, ...) is not type-checked: an argument of the
+  wrong type compiles and prints garbage. Pass each argument as the value and C
+  type its format expects: dereference what an iterator yields (`*val`, not
+  `val`, for `%d`), cast to the format's type (`as i32`, `as i64`, `as f64`),
+  and pass a C string pointer, never a Rust reference or `String`, for `%s`.
+""",
+)
+
 #: one call for several functions (``common.batch_candidate``); the agentic reply
 #: declines members one by one (``common.declined_members``).
 BATCH = Rule(
@@ -118,7 +130,14 @@ DECLINE = Rule(
 """,
 )
 
-RULES: tuple[Rule, ...] = (SAFE_INSIDE, KEEP_API, MEMORY_SAFE, BATCH, DECLINE)
+RULES: tuple[Rule, ...] = (
+    SAFE_INSIDE,
+    KEEP_API,
+    MEMORY_SAFE,
+    C_VARARGS,
+    BATCH,
+    DECLINE,
+)
 
 #: the line in each family's transform template that the rules replace
 SLOT = "@@RULES@@\n"

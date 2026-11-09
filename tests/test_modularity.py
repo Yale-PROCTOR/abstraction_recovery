@@ -294,7 +294,8 @@ def test_rules_render_in_order_and_batch_rules_only_for_batches() -> None:
     assert one.index("KEEP THE API, CHANGE THE INSIDE") < one.index(
         "NO NEW MEMORY ERRORS"
     )
-    assert one.index("NO NEW MEMORY ERRORS") < one.index("Decline only if")
+    assert one.index("NO NEW MEMORY ERRORS") < one.index("C VARIADIC CALLS")
+    assert one.index("C VARIADIC CALLS") < one.index("Decline only if")
     assert "names several functions" not in one
     assert "names several functions" in rules.render(single=True, batch=True)
     assert "instead of the file" in rules.render(single=True, batch=False)

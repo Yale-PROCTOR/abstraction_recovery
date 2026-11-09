@@ -61,7 +61,7 @@ _TELEMETRY = Telemetry(
     default_model=_DEFAULT_MODEL,
     prompt_versions={
         "identify": IDENTIFY_VERSION,
-        "transform": 10,
+        "transform": 11,
         "repair": 1,
         "refine": 1,
     },
