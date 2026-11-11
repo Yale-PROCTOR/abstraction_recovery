@@ -51,6 +51,12 @@ internal helpers and node types would be treated as fixed.
 
 ## How it runs
 
+The model plans once, then applies the plan one step at a time. The plan call
+sees the whole crate and decides what to recover and in which order. Each step
+is then its own model call on the crate as the previous steps left it, checked
+by `cargo build` and saved as a checkpoint, so one bad step is undone without
+losing the others.
+
 1. **Analyze.** Each active family's symbolic analyzer (in `tools/`) scans the
    crate and lists every place its idiom occurs. These are hints, not
    decisions. Containers have no analyzer; the model finds them.
@@ -59,12 +65,12 @@ internal helpers and node types would be treated as fixed.
    or declined with a one-line reason. It declines only when a disqualifier
    clearly applies, since a declined candidate is never tried. Needing `unsafe`
    to call a C callback the caller supplied is not a reason to decline.
-   Accepted candidates come in the order to apply them: structure-level
-   recoveries (containers, `tagged_union`, `generic`) first, then
-   function-level ones (`result`, `option`, `drop`, `rc`). The whole plan is
-   recorded as `plan` in the output metadata.
-3. **Transform.** Each accepted candidate is applied in plan order, starting
-   from the crate the previous ones left. The family's prompt says what to
+   Accepted candidates come in the order to apply them, highest impact first:
+   the recovery that removes the most C plumbing goes first, since it can make
+   others unnecessary. The whole plan is recorded as `plan` in the output
+   metadata.
+3. **Transform.** Each accepted candidate is applied in plan order, in its own
+   model call, starting from the crate the previous ones left. The family's prompt says what to
    recover; the rules in `abstractions/rules.py` say how every recovery must
    behave, chiefly:
    - **Safe inside, `unsafe` only at the API.** In the code a recovery writes or
@@ -73,6 +79,13 @@ internal helpers and node types would be treated as fixed.
      `unsafe` the recovery makes unnecessary is removed; calling a C callback
      the caller supplied is the only other `unsafe` allowed. C2Rust `unsafe` in
      code the recovery doesn't touch is left alone.
+   - **Keep the API, change the inside.** A type the public API takes or
+     returns keeps its C layout at the boundary; public functions convert it
+     on entry and exit, and the inside works on the idiomatic type.
+   - **No new memory errors.** No double free, use after free, leak or mixed
+     allocators: each allocation has one owner and is released once.
+   - **C variadic calls take exact C types.** Arguments to `printf`-style calls
+     are passed as the value and C type the format expects.
    - **Decline when it can't be done.** If a recovery would change the public
      API or observable behavior, or an earlier recovery already removed its
      target, the model changes nothing and replies `DECLINED: <reason>`.
@@ -88,9 +101,13 @@ internal helpers and node types would be treated as fixed.
    checked by `quality.py` for a broken C API, a "facade" (a std collection
    adopted while the raw pointers or `malloc`/`free` it replaces are still
    there) and added C allocation. Problems go back to the model as a critique,
-   up to `max_quality_iterations` times. A refine that breaks the build is
-   undone.
-6. **Checkpoint.** After each applied step the crate (without `target/`) is
+   with the same rules as the transform, which win over a critique point, up
+   to `max_quality_iterations` times. A refine that breaks the build is undone.
+6. **Drop added tests.** Files the step added under `tests/`, `benches/` or
+   `examples/` are deleted (before the refine and again after it) and listed
+   under `tests_removed`. They aren't part of the recovery and would only add
+   their own code to what the crate is measured on.
+7. **Checkpoint.** After each applied step the crate (without `target/`) is
    saved to `<artifacts_dir>/checkpoints/NN-<kind>-<function>/`, so the
    pipeline's gate can verify each step and keep the longest run that doesn't
    regress. The last checkpoint is the stage's output.
@@ -129,7 +146,8 @@ Produces `rust_project`. Alongside `models`, `usage` and `prompts`, it reports
 the counts `candidates`, `applied`, `rejected` and `declined`, and in
 `metadata`: `plan` (every candidate with its `source`, `decision` and
 `reason`), `abstractions_applied`, `abstractions_rejected`,
-`abstractions_declined`, `abstractions_revived`, `checkpoints`, and, when the
+`abstractions_declined`, `abstractions_revived`, `checkpoints`,
+`tests_removed`, and, when the
 budget stopped the loop, `abstractions_not_attempted` and `budget_stop`. With
 `quality_gate`, each applied candidate also has a `refine_log`.
 
@@ -163,7 +181,9 @@ budget stopped the loop, `abstractions_not_attempted` and `budget_stop`. With
   `PATH`, plus the provider's key (`OPENAI_API_KEY` for `openai/…`; OpenCode's
   free `opencode/…` models need none). A provider error (no credits, quota used
   up) is reported as soon as OpenCode gives up, instead of waiting out the
-  timeout.
+  timeout. Errors the provider clears on its own ("temporarily unavailable",
+  or "no credits remaining" just after a top-up) are retried after 30, 60 and
+  120 seconds.
 - **`llm`**: `llm_abstraction_recovery.py`, single-shot OpenAI calls over plain
   `urllib`: the plan in one call, then one file in and one file out per
   transform. Needs `OPENAI_API_KEY`. It can't do whole-crate migrations
@@ -174,7 +194,8 @@ budget stopped the loop, `abstractions_not_attempted` and `budget_stop`. With
 ## Code layout
 
 - `main.py`: the loop, budget, checkpoints and output envelope.
-- `common.py`: prompt assembly (contract, hints, family templates), plan
+- `common.py`: prompt assembly (contract, hints, family templates, the agentic
+  refine prompt), plan
   parsing, `cargo build` validation, the analyzer runners.
 - `abstractions/`: one module per family (its identify-prompt slice, kinds and
   transform templates), `base.py` (the shared identify skeleton and data
