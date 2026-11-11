@@ -1,8 +1,11 @@
-"""The opencode backend's CLI runner: retrying OpenCode's start-up DB race.
+"""The opencode backend's CLI runner: retrying failed runs that may succeed later.
 
 Covered:
 - a run that fails because parallel runs raced to create OpenCode's database
   is retried, and the retry's output is used;
+- a provider error that clears after a while (an unavailable service tier,
+  credits a top-up hasn't reached yet) is retried after a wait, matched in
+  the provider's messages only, and a failed attempt's usage is still counted;
 - any other failure is reported at once, without a retry, with the provider's
   error message when the output has one.
 
@@ -75,3 +78,59 @@ def test_a_run_that_gave_up_on_the_provider_is_stopped_early(tmp_path):
     assert time.monotonic() - start < 10
     assert proc.returncode != 0
     assert oc._api_error(proc.stderr) == "Free usage limit reached."
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Flex processing is temporarily unavailable. Please try again later.",
+        "You have no credits remaining. Add credits to continue.",
+    ],
+)
+def test_transient_provider_errors_are_retried(tmp_path, monkeypatch, message):
+    calls = _stub(
+        monkeypatch, [(1, "", f'Error: {{"message":"{message}"}}\n'), (0, _OK, "")]
+    )
+    assert oc._run_opencode("p", tmp_path, model="openai/gpt-5.6", timeout=10) == "done"
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize(
+    ("message", "retries"),
+    [
+        ("Flex processing is temporarily unavailable.", 3),
+        ("You have no credits remaining.", 1),
+    ],
+)
+def test_a_transient_error_that_persists_is_reported(
+    tmp_path, monkeypatch, message, retries
+):
+    """Credits get one retry, so an empty account fails fast."""
+    calls = _stub(monkeypatch, [(1, "", f'{{"message":"{message}"}}')])
+    with pytest.raises(oc.OpencodeError, match=message.split()[-1].rstrip(".")):
+        oc._run_opencode("p", tmp_path, model="openai/gpt-5.6", timeout=10)
+    assert len(calls) == 1 + retries
+
+
+def test_the_marker_in_tool_output_is_not_a_provider_error(tmp_path, monkeypatch):
+    calls = _stub(
+        monkeypatch,
+        [(1, "", "cargo: Resource temporarily unavailable (os error 11)\n")],
+    )
+    with pytest.raises(oc.OpencodeError):
+        oc._run_opencode("p", tmp_path, model="openai/gpt-5.6", timeout=10)
+    assert len(calls) == 1
+
+
+def test_a_failed_attempt_is_still_billed(tmp_path, monkeypatch):
+    step = '{"type":"step_finish","part":{"cost":0.25,"tokens":{"input":100}}}\n'
+    _stub(
+        monkeypatch,
+        [
+            (1, step, '{"message":"Flex processing is temporarily unavailable."}'),
+            (0, step + _OK, ""),
+        ],
+    )
+    before = oc._USAGE["cost_usd"]
+    oc._run_opencode("p", tmp_path, model="openai/gpt-5.6", timeout=10)
+    assert oc._USAGE["cost_usd"] - before == pytest.approx(0.5)

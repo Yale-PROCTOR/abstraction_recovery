@@ -56,6 +56,36 @@ class OpencodeError(BackendError):
 _DB_RACE = ("database is locked", "Failed query:")
 _DB_RACE_RETRIES = 3
 
+# Provider errors that clear on their own, each with the waits before its
+# retries: a service tier that is briefly unavailable, and a credit balance a
+# top-up hasn't reached yet. Credits get one retry, so an account that is really
+# out of credit fails fast. They are matched in the provider's error messages
+# only, not in the whole log, which also holds the agent's tool output.
+_TRANSIENT_WAITS_S = {
+    "temporarily unavailable": (30, 60, 120),
+    "no credits remaining": (60,),
+}
+
+
+def _retry_wait(err: str, retries: dict[str, int]) -> float | None:
+    """Seconds to wait before retrying a failed run, or None not to retry.
+    ``retries`` counts the retries so far per cause and is updated."""
+    if any(m in err for m in _DB_RACE):
+        n = retries.get("db race", 0)
+        if n < _DB_RACE_RETRIES:
+            retries["db race"] = n + 1
+            return 5 * (n + 1)
+        return None
+    messages = " ".join(_provider_messages(err))
+    for marker, waits in _TRANSIENT_WAITS_S.items():
+        if marker in messages:
+            n = retries.get(marker, 0)
+            if n < len(waits):
+                retries[marker] = n + 1
+                return waits[n]
+            return None
+    return None
+
 
 # Sandbox permission config OpenCode reads from the crate dir: allow its tools
 # (read/edit/bash) inside the project, deny escaping to other directories
@@ -93,13 +123,18 @@ _API_MESSAGE = re.compile(
 _GAVE_UP = "AI_RetryError"
 
 
+def _provider_messages(err: str) -> list[str]:
+    """The provider's error messages in a failed run's output, deduplicated."""
+    found = [a or b for a, b in _API_MESSAGE.findall(err)]
+    found = [m.removeprefix("Failed after 3 attempts. Last error: ") for m in found]
+    return list(dict.fromkeys(found))
+
+
 def _api_error(err: str) -> str:
     """The part of a failed run's output that says why: the provider's error
     messages when there are any (they sit before a long dump of response
     headers), else the output's tail."""
-    found = [a or b for a, b in _API_MESSAGE.findall(err)]
-    found = [m.removeprefix("Failed after 3 attempts. Last error: ") for m in found]
-    found = list(dict.fromkeys(found))
+    found = _provider_messages(err)
     return "; ".join(found) if found else err[-1000:]
 
 
@@ -172,18 +207,22 @@ def _run_opencode(
         "--dir",
         str(cwd.resolve()),
     ]
-    for attempt in range(_DB_RACE_RETRIES + 1):
+    retries: dict[str, int] = {}
+    while True:
         try:
             proc = _exec(cmd, cwd, timeout)
         except FileNotFoundError as exc:
             raise OpencodeError("opencode CLI not found on PATH") from exc
         except subprocess.TimeoutExpired as exc:
             raise OpencodeError(f"opencode timed out after {timeout}s") from exc
-        err = proc.stderr or proc.stdout or ""
-        if proc.returncode == 0 or not any(m in err for m in _DB_RACE):
+        if proc.returncode == 0:
             break
-        if attempt < _DB_RACE_RETRIES:
-            time.sleep(5 * (attempt + 1))
+        # A failed attempt was still billed for the steps it finished.
+        _account_usage(proc.stdout or "")
+        wait = _retry_wait(proc.stderr or proc.stdout or "", retries)
+        if wait is None:
+            break
+        time.sleep(wait)
     if proc.returncode != 0:
         err = proc.stderr or proc.stdout or ""
         raise OpencodeError(f"opencode exited {proc.returncode}: {_api_error(err)}")
@@ -217,6 +256,17 @@ _TELEMETRY = Telemetry(
     extra_usage=("cached_write_tokens", "reasoning_tokens"),
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
+
+
+def _account_usage(stdout: str) -> None:
+    """Fold the usage of every finished step in a run's JSON events."""
+    for line in stdout.splitlines():
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("type") == "step_finish":
+            _account_step(obj.get("part") or {})
 
 
 def _account_step(part: dict[str, Any]) -> None:

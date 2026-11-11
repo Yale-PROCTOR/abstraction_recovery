@@ -736,3 +736,70 @@ def test_rejected_candidate_revives_what_it_subsumed(tmp_path, monkeypatch):
     assert [a["function"] for a in out["metadata"]["abstractions_applied"]] == [
         "heap_insert"
     ]
+
+
+def test_test_files_a_step_adds_are_removed(tmp_path):
+    """Files a backend adds under tests/, benches/ or examples/ are deleted, with
+    any directory that leaves empty; files the input crate already had stay."""
+    src, crate = tmp_path / "src", tmp_path / "crate"
+    for root in (src, crate):
+        (root / "tests").mkdir(parents=True)
+        (root / "tests" / "kept.rs").write_text("// from the input\n")
+    (crate / "tests" / "added.rs").write_text("// added\n")
+    (crate / "examples" / "demo").mkdir(parents=True)
+    (crate / "examples" / "demo" / "main.rs").write_text("// added\n")
+    (crate / "src").mkdir()
+    (crate / "src" / "lib.rs").write_text("// the crate\n")
+
+    removed = main._drop_added_tests(src, crate)
+
+    assert removed == ["examples/demo/main.rs", "tests/added.rs"]
+    assert (crate / "tests" / "kept.rs").exists()
+    assert not (crate / "examples").exists()
+    assert (crate / "src" / "lib.rs").exists()
+
+
+def test_a_step_that_only_adds_a_test_file_changed_nothing(tmp_path, monkeypatch):
+    """Added test files are dropped before the "did it change anything" check,
+    so a transform that only writes a test is a decline, not a recovery."""
+    src, dst = _src(tmp_path), tmp_path / "out"
+    monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
+
+    def add_test(project, *a, **k):
+        (project / "tests").mkdir()
+        (project / "tests" / "t.rs").write_text("// a test\n", encoding="utf-8")
+        return ""
+
+    monkeypatch.setattr(claude, "transform_candidate", add_test)
+    monkeypatch.setattr(main, "validate", lambda p: (True, ""))
+
+    out = main.run_stage(_envelope(src, dst))
+    assert out["status"] == "skipped"
+    assert "every candidate was declined" in out["metadata"]["reason"]
+    assert out["metadata"]["abstractions_declined"][0]["reason"] == (
+        "the transform changed nothing"
+    )
+
+
+def test_added_test_files_are_dropped_before_the_build_check(tmp_path, monkeypatch):
+    src, dst = _src(tmp_path), tmp_path / "out"
+    monkeypatch.setattr(claude, "identify_candidates", _plan(_cand()))
+
+    def recover_and_add_test(project, *a, **k):
+        (project / "tests").mkdir()
+        (project / "tests" / "t.rs").write_text("// a test\n", encoding="utf-8")
+        return _touch(project)
+
+    built: list[bool] = []
+
+    def validate(p):
+        built.append((p / "tests").exists())
+        return True, ""
+
+    monkeypatch.setattr(claude, "transform_candidate", recover_and_add_test)
+    monkeypatch.setattr(main, "validate", validate)
+
+    out = main.run_stage(_envelope(src, dst))
+    assert out["status"] == "success"
+    assert out["metadata"]["tests_removed"] == ["tests/t.rs"]
+    assert built and not any(built)  # every build saw the crate without the test

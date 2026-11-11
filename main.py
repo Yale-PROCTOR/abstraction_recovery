@@ -38,7 +38,7 @@ import tempfile
 import time
 import tomllib
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import quality
 from abstractions.base import Plan
@@ -84,7 +84,12 @@ def _backend(name: str):
 
 
 def _refine_loop(
-    backend: Any, base: Path, dst: Path, candidate: Candidate, config: dict[str, Any]
+    backend: Any,
+    base: Path,
+    dst: Path,
+    candidate: Candidate,
+    config: dict[str, Any],
+    tidy: Callable[[], None] = lambda: None,
 ) -> list[dict[str, str]]:
     """Self-diagnostic quality descent (opt-in via ``quality_gate``): while
     ``quality.assess`` finds problems in the just-recovered crate, re-prompt the
@@ -97,7 +102,8 @@ def _refine_loop(
 
     Returns one record per refine attempted: the critique sent, and its
     ``outcome`` -- ``kept``, ``build_failed`` or ``backend_error`` (both undone)
-    -- so a run shows why it refined and what came of it."""
+    -- so a run shows why it refined and what came of it. ``tidy`` runs after
+    each refine, before its build check (it drops added test files)."""
     max_q = int(config.get("max_quality_iterations", 2))
     threshold = config.get("residual_threshold")
     refine = getattr(backend, "refine_candidate", None) or backend.repair_candidate
@@ -114,6 +120,7 @@ def _refine_loop(
         with _Snapshot(dst) as snap:
             try:
                 refine(dst, candidate, critique, config)
+                tidy()
             except BackendError:
                 snap.restore()
                 record["outcome"] = "backend_error"
@@ -266,6 +273,33 @@ def _tree(root: Path) -> dict[str, bytes]:
     }
 
 
+#: Cargo's directories for test, benchmark and example targets. Files a backend
+#: adds there aren't part of the recovery: they would only add their own code
+#: (often `unsafe` calls into the C API) to what the crate is measured on.
+_TEST_DIRS = ("tests", "benches", "examples")
+
+
+def _drop_added_tests(src: Path, crate: Path) -> list[str]:
+    """Delete files under ``_TEST_DIRS`` in ``crate`` that ``src`` doesn't have,
+    and directories left empty; return the deleted files' paths."""
+    removed: list[str] = []
+    for d in _TEST_DIRS:
+        top = crate / d
+        if not top.is_dir():
+            continue
+        for p in sorted(top.rglob("*"), reverse=True):
+            rel = p.relative_to(crate)
+            if p.is_dir() and not p.is_symlink():
+                if not any(p.iterdir()) and not (src / rel).exists():
+                    p.rmdir()
+            elif not (src / rel).exists():
+                p.unlink()
+                removed.append(rel.as_posix())
+        if not any(top.iterdir()) and not (src / d).exists():
+            top.rmdir()
+    return sorted(removed)
+
+
 def _present(crate: Path, name: str) -> bool:
     """Whether the crate's source still mentions ``name`` (a function or type).
     A name that isn't a plain identifier counts as present, so it is tried."""
@@ -338,6 +372,11 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     declined: list[dict[str, str]] = []
     not_attempted: list[dict[str, str]] = []
     revived: list[dict[str, str]] = []
+    tests_removed: list[str] = []
+
+    def drop_tests() -> None:
+        tests_removed.extend(_drop_added_tests(src, dst))
+
     checkpoints: list[dict[str, Any]] = []
     budget_stop: str | None = None
     give_up = ""
@@ -413,6 +452,10 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                 with _Snapshot(dst) as snap:
                     try:
                         reply = backend.transform_candidate(dst, call, manifest, config)
+                        # Test files the model added aren't part of the recovery:
+                        # drop them before "did it change anything" and every
+                        # build check, so neither counts them.
+                        drop_tests()
                         why = decline_reason(reply or "")
                         if (why is not None and len(step) == 1) or not snap.changed():
                             snap.restore()  # a decline may still have left edits
@@ -429,6 +472,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                         attempts = 0
                         while not ok and attempts < max_repair:
                             backend.repair_candidate(dst, call, detail, config)
+                            drop_tests()
                             ok, detail = validate(dst)
                             attempts += 1
                     except BackendError as exc:
@@ -451,7 +495,9 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                     if config.get("quality_gate"):
                         # Judge this step against the crate as it was before it,
                         # so earlier steps' edits aren't counted as its own.
-                        log = _refine_loop(backend, snap.copy, dst, call, config)
+                        log = _refine_loop(
+                            backend, snap.copy, dst, call, config, tidy=drop_tests
+                        )
                         refines = {
                             "refines": sum(r["outcome"] == "kept" for r in log),
                             "refine_log": log,
@@ -556,6 +602,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
             **_budget_meta(not_attempted, budget_stop),
             "abstractions_revived": revived,
             "checkpoints": checkpoints,
+            "tests_removed": tests_removed,
             "plan": plan_rows,
             **backend.extra_metadata(),
         },
