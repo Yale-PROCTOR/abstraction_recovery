@@ -89,6 +89,7 @@ def _refine_loop(
     dst: Path,
     candidate: Candidate,
     config: dict[str, Any],
+    manifest: dict[str, Any],
     tidy: Callable[[], None] = lambda: None,
 ) -> list[dict[str, str]]:
     """Self-diagnostic quality descent (opt-in via ``quality_gate``): while
@@ -106,7 +107,6 @@ def _refine_loop(
     each refine, before its build check (it drops added test files)."""
     max_q = int(config.get("max_quality_iterations", 2))
     threshold = config.get("residual_threshold")
-    refine = getattr(backend, "refine_candidate", None) or backend.repair_candidate
     log: list[dict[str, str]] = []
     for _ in range(max_q):
         report = quality.assess(base, dst)
@@ -115,11 +115,11 @@ def _refine_loop(
         critique = report.render_critique()
         if not critique:
             break
-        record = {"critique": critique[:2000], "outcome": "kept"}
+        record = {"critique": critique, "outcome": "kept"}
         log.append(record)
         with _Snapshot(dst) as snap:
             try:
-                refine(dst, candidate, critique, config)
+                backend.refine_candidate(dst, candidate, critique, config, manifest)
                 tidy()
             except BackendError:
                 snap.restore()
@@ -496,7 +496,13 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                         # Judge this step against the crate as it was before it,
                         # so earlier steps' edits aren't counted as its own.
                         log = _refine_loop(
-                            backend, snap.copy, dst, call, config, tidy=drop_tests
+                            backend,
+                            snap.copy,
+                            dst,
+                            call,
+                            config,
+                            manifest,
+                            tidy=drop_tests,
                         )
                         refines = {
                             "refines": sum(r["outcome"] == "kept" for r in log),

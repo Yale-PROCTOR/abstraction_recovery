@@ -134,3 +134,13 @@ def test_a_failed_attempt_is_still_billed(tmp_path, monkeypatch):
     before = oc._USAGE["cost_usd"]
     oc._run_opencode("p", tmp_path, model="openai/gpt-5.6", timeout=10)
     assert oc._USAGE["cost_usd"] - before == pytest.approx(0.5)
+
+
+def test_refine_sends_the_refine_prompt(tmp_path, monkeypatch):
+    calls = _stub(monkeypatch, [(0, _OK, "")])
+    c = oc.Candidate("vec", "src/a.rs", "f", "")
+    oc.refine_candidate(tmp_path, c, "- facade", {}, {"target_kind": "executable"})
+    prompt = calls[0][2]
+    assert "builds, but a check of the change" in prompt
+    assert "- facade" in prompt
+    assert prompt.startswith("CONTRACT. This crate is a PROGRAM")

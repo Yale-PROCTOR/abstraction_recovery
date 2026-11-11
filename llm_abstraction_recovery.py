@@ -326,7 +326,11 @@ def repair_candidate(
 
 
 def refine_candidate(
-    project: Path, candidate: Candidate, critique: str, config: dict[str, Any]
+    project: Path,
+    candidate: Candidate,
+    critique: str,
+    config: dict[str, Any],
+    manifest: dict[str, Any] | None = None,
 ) -> None:
     """Quality refine: a critique-driven rewrite of a compiling-but-non-idiomatic
     transform, to drive residual unsafe / facade residue down. Distinct from
