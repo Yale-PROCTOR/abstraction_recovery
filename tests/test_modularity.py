@@ -290,11 +290,24 @@ def test_every_family_template_has_one_rules_slot() -> None:
 
 def test_rules_render_in_order_and_batch_rules_only_for_batches() -> None:
     one = rules.render(single=False, batch=False)
-    assert one.index("SAFE INSIDE") < one.index("NO NEW MEMORY ERRORS")
+    assert one.index("SAFE INSIDE") < one.index("KEEP THE API, CHANGE THE INSIDE")
+    assert one.index("KEEP THE API, CHANGE THE INSIDE") < one.index(
+        "NO NEW MEMORY ERRORS"
+    )
     assert one.index("NO NEW MEMORY ERRORS") < one.index("Decline only if")
     assert "names several functions" not in one
     assert "names several functions" in rules.render(single=True, batch=True)
     assert "instead of the file" in rules.render(single=True, batch=False)
+
+
+def test_plan_ranks_by_impact_and_an_exposed_type_still_recovers() -> None:
+    prompt = common.identify_prompt({}, [])
+    assert "HIGHEST IMPACT FIRST" in prompt
+    assert "STRUCTURE FIRST" not in prompt
+    # an exposed type is converted at the boundary, not a reason to decline
+    assert "because a public function takes or returns the type" in prompt
+    assert "C struct then stays" not in prompt  # module docstring stays out
+    assert "the conversion cannot round-" in prompt
 
 
 def test_a_new_rule_reaches_every_transform_prompt(monkeypatch) -> None:
