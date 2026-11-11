@@ -70,8 +70,14 @@ collection `{target}`.
 Rules:
 - Preserve the EXACT public API: every `extern "C"` / `#[no_mangle]`
   function keeps its signature and linkage. Callers must not notice.
-- Preserve observable behavior: the same results, ordering, and side
-  effects.
+- Preserve observable behavior: the same results, the same order where the
+  API promises one (sorted, FIFO, by priority), and the same values written
+  through the caller's pointers. How often or in what order the collection
+  calls a comparator or hash function is not observable behavior.
+- A caller-supplied allocator (`mem_alloc` / `mem_free` in a config struct) is
+  not a reason to decline. Storage the caller never receives moves to
+  `{target}`; keep using the caller's allocator only for memory the API hands
+  to the caller or the caller frees.
 - Back the structure with `{target}` and express its operations through
   that collection's API; remove the now-dead hand-rolled allocation /
   linking / hashing / balancing code it subsumes.
@@ -99,7 +105,14 @@ to with the idiomatic Rust collection `{target}`.
 Rules:
 - Preserve the EXACT public API: every `extern "C"` / `#[no_mangle]` function
   keeps its signature and linkage. Callers must not notice.
-- Preserve observable behavior: the same results, ordering, and side effects.
+- Preserve observable behavior: the same results, the same order where the API
+  promises one (sorted, FIFO, by priority), and the same values written through
+  the caller's pointers. How often or in what order the collection calls a
+  comparator or hash function is not observable behavior.
+- A caller-supplied allocator (`mem_alloc` / `mem_free` in a config struct) is
+  not a reason to decline. Storage the caller never receives moves to
+  `{target}`; keep using the caller's allocator only for memory the API hands to
+  the caller or the caller frees.
 - Back the structure with `{target}` and express its operations through that
   collection's API; remove the now-dead hand-rolled allocation / linking /
   hashing / balancing code it subsumes.

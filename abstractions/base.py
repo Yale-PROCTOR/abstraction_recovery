@@ -131,7 +131,11 @@ DECLINE it if any clearly fails:
      store (a binary-heap array, a ring buffer's physical / wrapped slots); if
      an iterator re-emits internal nodes; or if outputs encode non-standard
      behavior (e.g. non-FIFO). A std collection lays memory out and orders
-     elements its own way.
+     elements its own way. Two things are NOT part of the contract, and
+     neither is a reason to decline: which allocator backs storage the caller
+     never receives (a caller-supplied `mem_alloc` / `mem_free` in a config
+     struct), and how often or in what order the structure calls a comparator
+     or hash function.
 
   3. GAP -- is there actually something to recover? Decline when the structure is
      already idiomatic in Rust (a thin wrapper over a fixed array / bit-set of
