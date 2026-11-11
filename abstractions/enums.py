@@ -1,4 +1,4 @@
-"""Enums family: internal tagged unions (`kind`/`type` + payload) → data-carrying
+"""Enums family: tagged unions (`kind`/`type` + payload) → data-carrying
 Rust `enum` + `match`.
 
 Unlike a container swap, this replaces the *type itself* and ripples across the
@@ -16,7 +16,7 @@ from __future__ import annotations
 from .base import Abstraction
 
 _KIND_ROWS = (
-    "  - internal tagged union (`kind`/`type` + payload)  -> tagged_union (enum)\n"
+    "  - tagged union (`kind`/`type` + payload)  -> tagged_union (enum)\n"
 )
 
 _DETAIL = """\
