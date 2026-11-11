@@ -56,6 +56,21 @@ class OpencodeError(BackendError):
 _DB_RACE = ("database is locked", "Failed query:")
 _DB_RACE_RETRIES = 3
 
+# Errors the provider reports for a moment and then clears: a service tier that
+# is briefly unavailable, or a credit balance that a top-up hasn't reached yet.
+# The same call usually succeeds a minute or two later.
+_TRANSIENT = ("temporarily unavailable", "no credits remaining")
+_TRANSIENT_WAITS_S = (30, 60, 120)
+
+
+def _retry_wait(err: str, attempt: int) -> float | None:
+    """Seconds to wait before retrying a failed run, or None not to retry."""
+    if any(m in err for m in _DB_RACE) and attempt < _DB_RACE_RETRIES:
+        return 5 * (attempt + 1)
+    if any(m in err for m in _TRANSIENT) and attempt < len(_TRANSIENT_WAITS_S):
+        return _TRANSIENT_WAITS_S[attempt]
+    return None
+
 
 # Sandbox permission config OpenCode reads from the crate dir: allow its tools
 # (read/edit/bash) inside the project, deny escaping to other directories
@@ -172,18 +187,21 @@ def _run_opencode(
         "--dir",
         str(cwd.resolve()),
     ]
-    for attempt in range(_DB_RACE_RETRIES + 1):
+    attempt = 0
+    while True:
         try:
             proc = _exec(cmd, cwd, timeout)
         except FileNotFoundError as exc:
             raise OpencodeError("opencode CLI not found on PATH") from exc
         except subprocess.TimeoutExpired as exc:
             raise OpencodeError(f"opencode timed out after {timeout}s") from exc
-        err = proc.stderr or proc.stdout or ""
-        if proc.returncode == 0 or not any(m in err for m in _DB_RACE):
+        if proc.returncode == 0:
             break
-        if attempt < _DB_RACE_RETRIES:
-            time.sleep(5 * (attempt + 1))
+        wait = _retry_wait(proc.stderr or proc.stdout or "", attempt)
+        if wait is None:
+            break
+        time.sleep(wait)
+        attempt += 1
     if proc.returncode != 0:
         err = proc.stderr or proc.stdout or ""
         raise OpencodeError(f"opencode exited {proc.returncode}: {_api_error(err)}")

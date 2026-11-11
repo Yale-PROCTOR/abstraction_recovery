@@ -1,8 +1,10 @@
-"""The opencode backend's CLI runner: retrying OpenCode's start-up DB race.
+"""The opencode backend's CLI runner: retrying failed runs that may succeed later.
 
 Covered:
 - a run that fails because parallel runs raced to create OpenCode's database
   is retried, and the retry's output is used;
+- a provider error that clears after a while (an unavailable service tier,
+  credits a top-up hasn't reached yet) is retried after a wait;
 - any other failure is reported at once, without a retry, with the provider's
   error message when the output has one.
 
@@ -75,3 +77,27 @@ def test_a_run_that_gave_up_on_the_provider_is_stopped_early(tmp_path):
     assert time.monotonic() - start < 10
     assert proc.returncode != 0
     assert oc._api_error(proc.stderr) == "Free usage limit reached."
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Flex processing is temporarily unavailable. Please try again later.",
+        "You have no credits remaining. Add credits to continue.",
+    ],
+)
+def test_transient_provider_errors_are_retried(tmp_path, monkeypatch, message):
+    calls = _stub(
+        monkeypatch, [(1, "", f'Error: {{"message":"{message}"}}\n'), (0, _OK, "")]
+    )
+    assert oc._run_opencode("p", tmp_path, model="openai/gpt-5.6", timeout=10) == "done"
+    assert len(calls) == 2
+
+
+def test_a_transient_error_that_persists_is_reported(tmp_path, monkeypatch):
+    calls = _stub(
+        monkeypatch, [(1, "", '{"message":"You have no credits remaining."}')]
+    )
+    with pytest.raises(oc.OpencodeError, match="no credits remaining"):
+        oc._run_opencode("p", tmp_path, model="openai/gpt-5.6", timeout=10)
+    assert len(calls) == 1 + len(oc._TRANSIENT_WAITS_S)

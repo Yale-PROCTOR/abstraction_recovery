@@ -736,3 +736,24 @@ def test_rejected_candidate_revives_what_it_subsumed(tmp_path, monkeypatch):
     assert [a["function"] for a in out["metadata"]["abstractions_applied"]] == [
         "heap_insert"
     ]
+
+
+def test_test_files_a_step_adds_are_removed(tmp_path):
+    """Files a backend adds under tests/, benches/ or examples/ are deleted, with
+    any directory that leaves empty; files the input crate already had stay."""
+    src, crate = tmp_path / "src", tmp_path / "crate"
+    for root in (src, crate):
+        (root / "tests").mkdir(parents=True)
+        (root / "tests" / "kept.rs").write_text("// from the input\n")
+    (crate / "tests" / "added.rs").write_text("// added\n")
+    (crate / "examples" / "demo").mkdir(parents=True)
+    (crate / "examples" / "demo" / "main.rs").write_text("// added\n")
+    (crate / "src").mkdir()
+    (crate / "src" / "lib.rs").write_text("// the crate\n")
+
+    removed = main._drop_added_tests(src, crate)
+
+    assert removed == ["examples/demo/main.rs", "tests/added.rs"]
+    assert (crate / "tests" / "kept.rs").exists()
+    assert not (crate / "examples").exists()
+    assert (crate / "src" / "lib.rs").exists()

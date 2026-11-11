@@ -266,6 +266,33 @@ def _tree(root: Path) -> dict[str, bytes]:
     }
 
 
+#: Cargo's directories for test, benchmark and example targets. Files a backend
+#: adds there aren't part of the recovery: they would only add their own code
+#: (often `unsafe` calls into the C API) to what the crate is measured on.
+_TEST_DIRS = ("tests", "benches", "examples")
+
+
+def _drop_added_tests(src: Path, crate: Path) -> list[str]:
+    """Delete files under ``_TEST_DIRS`` in ``crate`` that ``src`` doesn't have,
+    and directories left empty; return the deleted files' paths."""
+    removed: list[str] = []
+    for d in _TEST_DIRS:
+        top = crate / d
+        if not top.is_dir():
+            continue
+        for p in sorted(top.rglob("*"), reverse=True):
+            rel = p.relative_to(crate)
+            if p.is_dir() and not p.is_symlink():
+                if not any(p.iterdir()) and not (src / rel).exists():
+                    p.rmdir()
+            elif not (src / rel).exists():
+                p.unlink()
+                removed.append(rel.as_posix())
+        if not any(top.iterdir()) and not (src / d).exists():
+            top.rmdir()
+    return sorted(removed)
+
+
 def _present(crate: Path, name: str) -> bool:
     """Whether the crate's source still mentions ``name`` (a function or type).
     A name that isn't a plain identifier counts as present, so it is tried."""
@@ -338,6 +365,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     declined: list[dict[str, str]] = []
     not_attempted: list[dict[str, str]] = []
     revived: list[dict[str, str]] = []
+    tests_removed: list[str] = []
     checkpoints: list[dict[str, Any]] = []
     budget_stop: str | None = None
     give_up = ""
@@ -447,6 +475,9 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                                 {**_where(c), "reason": skipped[c.function]}
                             )
                             failed.append(c)
+                    # Before the quality check, so it judges only the recovery;
+                    # again after it, since a refine may add test files too.
+                    tests_removed += _drop_added_tests(src, dst)
                     refines: dict[str, Any] = {}
                     if config.get("quality_gate"):
                         # Judge this step against the crate as it was before it,
@@ -456,6 +487,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                             "refines": sum(r["outcome"] == "kept" for r in log),
                             "refine_log": log,
                         }
+                    tests_removed += _drop_added_tests(src, dst)
                     applied += [
                         {**_where(c), **refines} for c in step if c not in failed
                     ]
@@ -556,6 +588,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
             **_budget_meta(not_attempted, budget_stop),
             "abstractions_revived": revived,
             "checkpoints": checkpoints,
+            "tests_removed": tests_removed,
             "plan": plan_rows,
             **backend.extra_metadata(),
         },
