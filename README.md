@@ -103,16 +103,19 @@ losing the others.
    there) and added C allocation. Problems go back to the model as a critique,
    with the same rules as the transform, which win over a critique point, up
    to `max_quality_iterations` times. A refine that breaks the build is undone.
-6. **Drop added tests.** Files the step added under `tests/`, `benches/` or
-   `examples/` are deleted (before the refine and again after it) and listed
-   under `tests_removed`. They aren't part of the recovery and would only add
-   their own code to what the crate is measured on.
-7. **Checkpoint.** After each applied step the crate (without `target/`) is
+6. **Checkpoint.** After each applied step the crate (without `target/`) is
    saved to `<artifacts_dir>/checkpoints/NN-<kind>-<function>/`, so the
    pipeline's gate can verify each step and keep the longest run that doesn't
    regress. The last checkpoint is the stage's output.
 
 Around this loop:
+
+- **Tests the model writes are dropped.** After every transform, repair and
+  refine, files the model added under `tests/`, `benches/` or `examples/` are
+  deleted before anything checks the step, and listed under `tests_removed`.
+  They aren't part of the recovery and would only add their own code to what
+  the crate is measured on. A step that only added a test counts as changing
+  nothing.
 
 - **Nothing is skipped silently.** A candidate the model declines, whose
   transform changes nothing, or whose target an earlier step removed is listed
@@ -181,9 +184,9 @@ budget stopped the loop, `abstractions_not_attempted` and `budget_stop`. With
   `PATH`, plus the provider's key (`OPENAI_API_KEY` for `openai/…`; OpenCode's
   free `opencode/…` models need none). A provider error (no credits, quota used
   up) is reported as soon as OpenCode gives up, instead of waiting out the
-  timeout. Errors the provider clears on its own ("temporarily unavailable",
-  or "no credits remaining" just after a top-up) are retried after 30, 60 and
-  120 seconds.
+  timeout. Errors the provider clears on its own are retried: "temporarily
+  unavailable" after 30, 60 and 120 seconds, and "no credits remaining" (a
+  top-up that hasn't arrived yet) once, after 60 seconds.
 - **`llm`**: `llm_abstraction_recovery.py`, single-shot OpenAI calls over plain
   `urllib`: the plan in one call, then one file in and one file out per
   transform. Needs `OPENAI_API_KEY`. It can't do whole-crate migrations
