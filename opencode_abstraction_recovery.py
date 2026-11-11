@@ -255,7 +255,7 @@ _TELEMETRY = Telemetry(
     default_model="opencode",
     prompt_versions={
         "identify": IDENTIFY_VERSION,
-        "transform": 13,
+        "transform": 14,
         "repair": 2,
         "refine": 1,
     },

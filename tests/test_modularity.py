@@ -349,3 +349,12 @@ def test_refine_prompt_sends_the_whole_critique() -> None:
     c = Candidate("vec", "src/a.rs", "f", "")
     critique = "- exported functions were removed\n" + "- a facade\n" * 500
     assert critique in common.agentic_refine_prompt(c, critique)
+
+
+def test_allocator_and_comparator_calls_are_not_the_contract() -> None:
+    """A configurable allocator or the comparator's call order isn't a reason
+    to decline a container, in the plan or in the transform."""
+    c = Candidate("vec", "src/a.rs", "f", "")
+    assert "not a reason to decline" in common.agentic_transform_prompt(c)
+    assert "comparator" in common.agentic_transform_prompt(c)
+    assert "NOT part of the contract" in common.identify_prompt({}, [], {})
