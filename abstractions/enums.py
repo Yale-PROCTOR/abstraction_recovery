@@ -15,9 +15,7 @@ from __future__ import annotations
 
 from .base import Abstraction
 
-_KIND_ROWS = (
-    "  - tagged union (`kind`/`type` + payload)  -> tagged_union (enum)\n"
-)
+_KIND_ROWS = "  - tagged union (`kind`/`type` + payload)  -> tagged_union (enum)\n"
 
 _DETAIL = """\
 A TAGGED UNION (kind `tagged_union`) is a struct with an enum discriminant field
