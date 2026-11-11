@@ -238,11 +238,12 @@ def agentic_refine_prompt(
     quality critique of a step that builds, and the transform's rules, so the
     critique can't override them. The batch and decline rules are left out: a
     refine works on a recovery already made, and its reply isn't read. The
-    critique is cut at its end, since its most serious points come first."""
+    critique is sent whole: it is one line per problem, a few hundred
+    characters."""
     template = rules.fill(_REFINE_AGENTIC, single=False, batch=False, skip=("decline",))
     return contract(manifest) + template.format(
         function=candidate.function, file=candidate.file
-    ).replace("@@CRITIQUE@@", critique[:4000])
+    ).replace("@@CRITIQUE@@", critique)
 
 
 def single_transform_prompt(

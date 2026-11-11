@@ -345,9 +345,7 @@ def test_refine_prompt_says_the_crate_builds_and_keeps_the_rules() -> None:
     assert "DECLINED" not in prompt  # a refine's reply isn't read
 
 
-def test_refine_prompt_keeps_the_start_of_a_long_critique() -> None:
+def test_refine_prompt_sends_the_whole_critique() -> None:
     c = Candidate("vec", "src/a.rs", "f", "")
-    critique = "- exported functions were removed\n" + "- a facade\n" * 1000
-    assert "exported functions were removed" in common.agentic_refine_prompt(
-        c, critique
-    )
+    critique = "- exported functions were removed\n" + "- a facade\n" * 500
+    assert critique in common.agentic_refine_prompt(c, critique)

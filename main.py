@@ -115,7 +115,7 @@ def _refine_loop(
         critique = report.render_critique()
         if not critique:
             break
-        record = {"critique": critique[:2000], "outcome": "kept"}
+        record = {"critique": critique, "outcome": "kept"}
         log.append(record)
         with _Snapshot(dst) as snap:
             try:
