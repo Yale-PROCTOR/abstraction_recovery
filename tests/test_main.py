@@ -240,7 +240,7 @@ def test_refine_build_break_reverts_to_last_building_version(tmp_path, monkeypat
 
     monkeypatch.setattr(main, "validate", fake_validate)
 
-    def bad_refine(project, candidate, critique, config):
+    def bad_refine(project, candidate, critique, config, *a):
         (project / candidate.file).write_text("BROKEN\n", encoding="utf-8")
 
     monkeypatch.setattr(claude, "refine_candidate", bad_refine, raising=False)

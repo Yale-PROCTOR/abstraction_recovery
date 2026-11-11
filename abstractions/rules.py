@@ -143,18 +143,21 @@ RULES: tuple[Rule, ...] = (
 SLOT = "@@RULES@@\n"
 
 
-def render(*, single: bool, batch: bool) -> str:
+def render(*, single: bool, batch: bool, skip: tuple[str, ...] = ()) -> str:
     """The rules for one transform prompt: the single-shot or agentic text, with
-    the batch-only rules only for a batch."""
+    the batch-only rules only for a batch, and without the rules named in
+    ``skip``."""
     return "".join(
         (r.single if single and r.single is not None else r.agentic)
         for r in RULES
-        if batch or not r.batch_only
+        if (batch or not r.batch_only) and r.name not in skip
     )
 
 
-def fill(template: str, *, single: bool, batch: bool) -> str:
+def fill(
+    template: str, *, single: bool, batch: bool, skip: tuple[str, ...] = ()
+) -> str:
     """``template`` with its ``@@RULES@@`` line replaced by the rules."""
     if template.count(SLOT) != 1:
         raise ValueError("a transform template needs exactly one @@RULES@@ line")
-    return template.replace(SLOT, render(single=single, batch=batch))
+    return template.replace(SLOT, render(single=single, batch=batch, skip=skip))

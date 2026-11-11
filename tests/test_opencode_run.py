@@ -138,9 +138,8 @@ def test_a_failed_attempt_is_still_billed(tmp_path, monkeypatch):
 
 def test_refine_sends_the_refine_prompt(tmp_path, monkeypatch):
     calls = _stub(monkeypatch, [(0, _OK, "")])
-    (tmp_path / "proctor.toml").write_text('target_kind = "executable"\n')
     c = oc.Candidate("vec", "src/a.rs", "f", "")
-    oc.refine_candidate(tmp_path, c, "- facade", {})
+    oc.refine_candidate(tmp_path, c, "- facade", {}, {"target_kind": "executable"})
     prompt = calls[0][2]
     assert "builds, but a check of the change" in prompt
     assert "- facade" in prompt

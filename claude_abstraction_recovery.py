@@ -32,7 +32,6 @@ from common import (
     call_timeout,
     identify_prompt,
     plan_from_json,
-    read_manifest,
 )
 from telemetry import Telemetry
 
@@ -208,11 +207,15 @@ def repair_candidate(
 
 
 def refine_candidate(
-    project: Path, candidate: Candidate, critique: str, config: dict[str, Any]
+    project: Path,
+    candidate: Candidate,
+    critique: str,
+    config: dict[str, Any],
+    manifest: dict[str, Any] | None = None,
 ) -> None:
     """Quality refine: the step builds, so this sends the critique with the
     transform's rules, not the build-repair prompt."""
-    prompt = agentic_refine_prompt(candidate, critique, read_manifest(project))
+    prompt = agentic_refine_prompt(candidate, critique, manifest)
     result = _run_claude(
         prompt,
         project,

@@ -18,7 +18,6 @@ from __future__ import annotations
 import json
 import re
 import subprocess
-import tomllib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -236,20 +235,14 @@ def agentic_refine_prompt(
     candidate: Candidate, critique: str, manifest: dict[str, Any] | None = None
 ) -> str:
     """The agentic (claude/opencode) refine prompt: the crate's contract, the
-    quality critique of a step that builds, and the same shared rules as its
-    transform, so the critique can't override them."""
-    template = rules.fill(_REFINE_AGENTIC, single=False, batch=_is_batch(candidate))
+    quality critique of a step that builds, and the transform's rules, so the
+    critique can't override them. The batch and decline rules are left out: a
+    refine works on a recovery already made, and its reply isn't read. The
+    critique is cut at its end, since its most serious points come first."""
+    template = rules.fill(_REFINE_AGENTIC, single=False, batch=False, skip=("decline",))
     return contract(manifest) + template.format(
         function=candidate.function, file=candidate.file
-    ).replace("@@CRITIQUE@@", critique[-4000:])
-
-
-def read_manifest(project: Path) -> dict[str, Any]:
-    """The crate's ``proctor.toml``, or {} if it has none."""
-    path = project / "proctor.toml"
-    if not path.is_file():
-        return {}
-    return tomllib.loads(path.read_text(encoding="utf-8"))
+    ).replace("@@CRITIQUE@@", critique[:4000])
 
 
 def single_transform_prompt(
