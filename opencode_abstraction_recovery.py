@@ -34,10 +34,12 @@ from common import (
     BackendError,
     Candidate,
     Plan,
+    agentic_refine_prompt,
     agentic_transform_prompt,
     call_timeout,
     identify_prompt,
     plan_from_json,
+    read_manifest,
 )
 from telemetry import Telemetry
 
@@ -231,7 +233,12 @@ def _run_opencode(
 _TELEMETRY = Telemetry(
     provider="openai",
     default_model="opencode",
-    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 13, "repair": 2},
+    prompt_versions={
+        "identify": IDENTIFY_VERSION,
+        "transform": 13,
+        "repair": 2,
+        "refine": 1,
+    },
     extra_usage=("cached_write_tokens", "reasoning_tokens"),
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
@@ -307,3 +314,16 @@ def repair_candidate(
         prompt, project, model=model, timeout=call_timeout(config, "repair", 900)
     )
     _account("repair", model)
+
+
+def refine_candidate(
+    project: Path, candidate: Candidate, critique: str, config: dict[str, Any]
+) -> None:
+    """Quality refine: the step builds, so this sends the critique with the
+    transform's rules, not the build-repair prompt."""
+    model = _model(config)
+    prompt = agentic_refine_prompt(candidate, critique, read_manifest(project))
+    _run_opencode(
+        prompt, project, model=model, timeout=call_timeout(config, "repair", 900)
+    )
+    _account("refine", model)

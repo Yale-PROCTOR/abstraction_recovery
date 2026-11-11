@@ -101,3 +101,14 @@ def test_a_transient_error_that_persists_is_reported(tmp_path, monkeypatch):
     with pytest.raises(oc.OpencodeError, match="no credits remaining"):
         oc._run_opencode("p", tmp_path, model="openai/gpt-5.6", timeout=10)
     assert len(calls) == 1 + len(oc._TRANSIENT_WAITS_S)
+
+
+def test_refine_sends_the_refine_prompt(tmp_path, monkeypatch):
+    calls = _stub(monkeypatch, [(0, _OK, "")])
+    (tmp_path / "proctor.toml").write_text('target_kind = "executable"\n')
+    c = oc.Candidate("vec", "src/a.rs", "f", "")
+    oc.refine_candidate(tmp_path, c, "- facade", {})
+    prompt = calls[0][2]
+    assert "builds, but a check of the change" in prompt
+    assert "- facade" in prompt
+    assert prompt.startswith("CONTRACT. This crate is a PROGRAM")

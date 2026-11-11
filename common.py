@@ -18,6 +18,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import tomllib
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -213,6 +214,42 @@ def agentic_transform_prompt(
     return contract(manifest) + template.format(
         function=candidate.function, file=candidate.file, target=_target_for(candidate)
     )
+
+
+_REFINE_AGENTIC = """\
+Your recovery of `{function}` in `{file}` builds, but a check of the change
+found these problems:
+
+@@CRITIQUE@@
+
+Fix them and keep the recovery. The crate must still build and behave exactly as
+before. The rules for the recovery still apply:
+
+@@RULES@@
+- Where a point above conflicts with a rule, follow the rule. For example, a
+  field the public API exposes stays, even if it is a raw pointer.
+Run `cargo build` to confirm before finishing.
+"""
+
+
+def agentic_refine_prompt(
+    candidate: Candidate, critique: str, manifest: dict[str, Any] | None = None
+) -> str:
+    """The agentic (claude/opencode) refine prompt: the crate's contract, the
+    quality critique of a step that builds, and the same shared rules as its
+    transform, so the critique can't override them."""
+    template = rules.fill(_REFINE_AGENTIC, single=False, batch=_is_batch(candidate))
+    return contract(manifest) + template.format(
+        function=candidate.function, file=candidate.file
+    ).replace("@@CRITIQUE@@", critique[-4000:])
+
+
+def read_manifest(project: Path) -> dict[str, Any]:
+    """The crate's ``proctor.toml``, or {} if it has none."""
+    path = project / "proctor.toml"
+    if not path.is_file():
+        return {}
+    return tomllib.loads(path.read_text(encoding="utf-8"))
 
 
 def single_transform_prompt(

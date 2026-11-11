@@ -27,10 +27,12 @@ from common import (
     BackendError,
     Candidate,
     Plan,
+    agentic_refine_prompt,
     agentic_transform_prompt,
     call_timeout,
     identify_prompt,
     plan_from_json,
+    read_manifest,
 )
 from telemetry import Telemetry
 
@@ -108,7 +110,12 @@ def _run_claude(
 _TELEMETRY = Telemetry(
     provider="anthropic",
     default_model="claude-code",
-    prompt_versions={"identify": IDENTIFY_VERSION, "transform": 13, "repair": 2},
+    prompt_versions={
+        "identify": IDENTIFY_VERSION,
+        "transform": 13,
+        "repair": 2,
+        "refine": 1,
+    },
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
 _TURNS: dict[str, int] = {"n": 0}  # agent turn count (claude-specific metadata)
@@ -198,3 +205,19 @@ def repair_candidate(
         timeout=call_timeout(config, "transform", 900),
     )
     _account("repair", prompt, result)
+
+
+def refine_candidate(
+    project: Path, candidate: Candidate, critique: str, config: dict[str, Any]
+) -> None:
+    """Quality refine: the step builds, so this sends the critique with the
+    transform's rules, not the build-repair prompt."""
+    prompt = agentic_refine_prompt(candidate, critique, read_manifest(project))
+    result = _run_claude(
+        prompt,
+        project,
+        allowed_tools=_EDIT_TOOLS,
+        max_turns=30,
+        timeout=call_timeout(config, "transform", 900),
+    )
+    _account("refine", prompt, result)

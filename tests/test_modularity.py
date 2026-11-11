@@ -325,3 +325,20 @@ def test_call_timeouts_come_from_config_or_the_backend_default() -> None:
     assert common.call_timeout(cfg, "identify", 300) == 1800
     assert common.call_timeout(cfg, "transform", 900) == 2400
     assert common.call_timeout(cfg, "repair", 900) == 2400
+
+
+def test_refine_prompt_says_the_crate_builds_and_keeps_the_rules() -> None:
+    """An agentic refine gets its critique with the transform's rules and the
+    crate's contract, not the build-repair prompt."""
+    c = Candidate("vec", "src/arraylist.rs", "arraylist_new", "")
+    manifest = {"target_kind": "library", "api_functions": ["arraylist_new"]}
+    prompt = common.agentic_refine_prompt(
+        c, "- `src/arraylist.rs` still has ...", manifest
+    )
+    assert "builds, but a check of the change" in prompt
+    assert "not compiling" not in prompt
+    assert "- `src/arraylist.rs` still has ..." in prompt
+    assert "KEEP THE API" in prompt
+    assert prompt.startswith(common.contract(manifest))
+    assert "follow the rule" in prompt
+    assert "{function}" not in prompt and "@@" not in prompt
