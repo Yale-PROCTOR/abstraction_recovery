@@ -362,3 +362,11 @@ def refine_candidate(
         prompt, project, model=model, timeout=call_timeout(config, "repair", 900)
     )
     _account("refine", model)
+
+
+def repair_validation(project: Path, prompt: str, config: dict[str, Any]) -> None:
+    model = _model(config)
+    _run_opencode(
+        prompt, project, model=model, timeout=call_timeout(config, "repair", 900)
+    )
+    _account("validation_repair", model)

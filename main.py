@@ -37,11 +37,13 @@ import sys
 import tempfile
 import time
 import tomllib
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
 import quality
 from abstractions.base import Plan
+from validation import FinalValidation, ValidationDeadline
 from common import (
     SCHEMA_VERSION,
     STAGE_ID,
@@ -355,6 +357,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     checkpoints_dir = Path(artifacts) / "checkpoints" if artifacts else None
     manifest = tomllib.loads((src / "proctor.toml").read_text(encoding="utf-8"))
     max_repair = int(config.get("max_repair_iterations", 3))
+    validation = FinalValidation(envelope)
     budget = _Budget.from_envelope(envelope, backend)
     batch_size = int(config.get("batch_size", 8))
 
@@ -376,6 +379,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
 
     def drop_tests() -> None:
         tests_removed.extend(_drop_added_tests(src, dst))
+        validation.restore_oracle(dst)
 
     checkpoints: list[dict[str, Any]] = []
     budget_stop: str | None = None
@@ -387,6 +391,8 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
     active_kinds = {k for m in active for k in m.kinds}
 
     try:
+        with validation.bounded():
+            validation.prepare()
         # The analyzers surface what an LLM scan misses or mis-ranks (the big
         # AST node for enums, the core error-returning API for result, ...). The
         # model sees them as hints and judges them like its own finds.
@@ -405,6 +411,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                 "metadata": {
                     "reason": "no candidate abstractions found",
                     "plan": plan_rows,
+                    "test_validation": validation.report,
                 },
                 "error": None,
             }
@@ -415,7 +422,10 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
         # test_generation stage leaves a `translated_rust -> .` self-alias in its
         # output; following it recurses forever (ELOOP). discipline_repair's copy
         # already guards against this; mirror that tolerance here.
-        shutil.copytree(src, dst, symlinks=True)
+        if validation.has_oracle:
+            validation.copy_project(dst)
+        else:
+            shutil.copytree(src, dst, symlinks=True)
 
         # Each step starts from the crate as the previous ones left it. A step is
         # one candidate, or consecutive same-file result/option candidates
@@ -530,17 +540,28 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                     revivable.remove(r)
                     revived.append(_where(r))
                 queue[:0] = back
-    except BackendError as exc:
+    except (BackendError, ValidationDeadline) as exc:
         # Identify crashed or ran out of budget (an LLM/API error, a bad reply).
         # Give up: the handling below never leaves partially-edited code behind
         # -- fail-open forwards the input crate ("recovery can never sink a run").
         # A crash during one candidate is handled per candidate, above.
         give_up = f"{type(exc).__name__}: {exc}"
+        if isinstance(exc, ValidationDeadline):
+            validation.timed_out()
 
     if give_up:
         ok, detail = False, give_up
     elif dst.exists():
-        ok, detail = validate(dst)
+        try:
+            with validation.bounded() if validation.enabled else nullcontext():
+                validation.restore_oracle(dst)
+                ok, detail = validate(dst)
+                if ok and applied and validation.enabled:
+                    ok, detail = validation.finish(
+                        dst, backend, manifest, validate, drop_tests
+                    )
+        except ValidationDeadline:
+            ok, detail = False, validation.timed_out()
     else:
         ok, detail = False, "no output produced"
     shutil.rmtree(dst / "target", ignore_errors=True)
@@ -571,6 +592,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                     **_budget_meta(not_attempted, budget_stop),
                     "abstractions_revived": revived,
                     "plan": plan_rows,
+                    "test_validation": validation.report,
                 },
                 "error": f"abstraction recovery did not validate: {reason[:500]}",
             }
@@ -589,6 +611,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
                 **_budget_meta(not_attempted, budget_stop),
                 "abstractions_revived": revived,
                 "plan": plan_rows,
+                "test_validation": validation.report,
             },
             "error": None,
         }
@@ -610,6 +633,7 @@ def run_stage(envelope: dict[str, Any]) -> dict[str, Any]:
             "checkpoints": checkpoints,
             "tests_removed": tests_removed,
             "plan": plan_rows,
+            "test_validation": validation.report,
             **backend.extra_metadata(),
         },
         "error": None,

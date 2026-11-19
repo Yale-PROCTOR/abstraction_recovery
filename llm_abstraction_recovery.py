@@ -79,7 +79,10 @@ def extra_metadata() -> dict[str, Any]:
 
 def _model(config: dict[str, Any]) -> str:
     return str(
-        config.get("llm_model") or os.environ.get("OPENAI_MODEL") or _DEFAULT_MODEL
+        config.get("model")
+        or config.get("llm_model")
+        or os.environ.get("OPENAI_MODEL")
+        or _DEFAULT_MODEL
     )
 
 
@@ -353,3 +356,41 @@ def refine_candidate(
         timeout=call_timeout(config, "transform", 600),
     )
     path.write_text(_extract_code(reply) + "\n", encoding="utf-8")
+
+
+def repair_validation(project: Path, prompt: str, config: dict[str, Any]) -> None:
+    files = {
+        path.relative_to(project).as_posix(): path.read_text(encoding="utf-8")
+        for path in [project / "Cargo.toml", *_rs_files(project)]
+        if path.is_file()
+        and path.resolve().is_relative_to(project.resolve())
+        and not {"tests", "test_vectors", "runner"}.intersection(
+            path.relative_to(project).parts
+        )
+    }
+    source = json.dumps(files)
+    if len(source) > int(config.get("identify_char_budget", _IDENTIFY_CHAR_BUDGET)):
+        raise LlmError(
+            "project source exceeds the final validation repair context budget"
+        )
+    reply = _chat(
+        "Return ONLY a JSON object mapping existing implementation file paths to their "
+        "complete replacement contents. Include only files requiring changes.",
+        prompt + "\nCurrent implementation files:\n" + source,
+        kind="validation_repair",
+        config=config,
+        timeout=call_timeout(config, "repair", 600),
+    )
+    try:
+        replacements = json.loads(reply)
+    except ValueError as exc:
+        raise LlmError("final validation repair returned invalid JSON") from exc
+    if not isinstance(replacements, dict) or any(
+        name not in files or not isinstance(content, str)
+        for name, content in replacements.items()
+    ):
+        raise LlmError(
+            "final validation repair must replace existing implementation files"
+        )
+    for name, content in replacements.items():
+        (project / name).write_text(content, encoding="utf-8")

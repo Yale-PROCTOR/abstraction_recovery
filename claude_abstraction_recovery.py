@@ -54,6 +54,7 @@ def _run_claude(
     allowed_tools: tuple[str, ...],
     max_turns: int,
     timeout: int,
+    model: str | None = None,
 ) -> dict[str, Any]:
     """Run `claude -p` headless in `cwd`, return the parsed JSON result.
 
@@ -72,6 +73,8 @@ def _run_claude(
         "--allowedTools",
         *allowed_tools,
     ]
+    if model:
+        cmd += ["--model", model]
     try:
         proc = subprocess.run(
             cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout
@@ -168,6 +171,7 @@ def identify_candidates(
         allowed_tools=_READ_TOOLS,
         max_turns=8,
         timeout=call_timeout(config, "identify", 300),
+        model=config.get("model"),
     )
     text = _account("identify", prompt, result)
     return plan_from_json(text, hints)
@@ -186,6 +190,7 @@ def transform_candidate(
         allowed_tools=_EDIT_TOOLS,
         max_turns=30,
         timeout=call_timeout(config, "transform", 900),
+        model=config.get("model"),
     )
     return _account("transform", prompt, result)
 
@@ -202,6 +207,7 @@ def repair_candidate(
         allowed_tools=_EDIT_TOOLS,
         max_turns=30,
         timeout=call_timeout(config, "transform", 900),
+        model=config.get("model"),
     )
     _account("repair", prompt, result)
 
@@ -222,5 +228,18 @@ def refine_candidate(
         allowed_tools=_EDIT_TOOLS,
         max_turns=30,
         timeout=call_timeout(config, "transform", 900),
+        model=config.get("model"),
     )
     _account("refine", prompt, result)
+
+
+def repair_validation(project: Path, prompt: str, config: dict[str, Any]) -> None:
+    result = _run_claude(
+        prompt,
+        project,
+        allowed_tools=_EDIT_TOOLS,
+        max_turns=30,
+        timeout=call_timeout(config, "repair", 900),
+        model=config.get("model"),
+    )
+    _account("validation_repair", prompt, result)
