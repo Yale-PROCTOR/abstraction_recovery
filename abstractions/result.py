@@ -54,9 +54,11 @@ Rules:
   values do NOT change.
 - Shape: move the logic into a private function that returns `Result<T, E>` /
   `Option<T>` (safe, per the rule on `unsafe` below), and make the public
-  function a thin wrapper that converts it back to the C code. Rust callers in
-  this crate call the private function and use `?`, not the public one. An
-  internal function (one that isn't public API) can simply return `Result`.
+  function a thin wrapper that converts it back to the C code. Editable Rust
+  callers in this crate call the private function and use `?`, not the public
+  one. An internal function can simply return `Result` except `main_0`, which
+  keeps its original signature and converts back at that boundary. Leave `main`
+  unchanged.
   Do NOT wrap a body in an immediately-called closure (`(|| {{ ... }})()`), and
   write guards as `if bad {{ return Err(e); }}`, not
   `cond.then_some(()).ok_or(e)?`.
@@ -82,9 +84,11 @@ Rules:
 - The public `extern "C"` signature and observable return values do NOT change.
 - Shape: move the logic into a private function that returns `Result<T, E>` /
   `Option<T>` (safe, per the rule on `unsafe` below), and make the public
-  function a thin wrapper that converts it back to the C code. Rust callers in
-  this crate call the private function and use `?`, not the public one. An
-  internal function (one that isn't public API) can simply return `Result`.
+  function a thin wrapper that converts it back to the C code. Editable Rust
+  callers in this crate call the private function and use `?`, not the public
+  one. An internal function can simply return `Result` except `main_0`, which
+  keeps its original signature and converts back at that boundary. Leave `main`
+  unchanged.
   Do NOT wrap a body in an immediately-called closure (`(|| {{ ... }})()`), and
   write guards as `if bad {{ return Err(e); }}`, not
   `cond.then_some(()).ok_or(e)?`.

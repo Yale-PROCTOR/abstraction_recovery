@@ -106,6 +106,9 @@ these patterns and the `kind` to report:
 
 @@KIND_ROWS@@
 @@DETAILS@@
+First DECLINE any candidate that cannot satisfy RECOVERY BOUNDARIES, even if
+the tests below would accept it.
+
 Judge every candidate, your own and the analyzer's, with three tests --
 DECLINE it if any clearly fails:
 

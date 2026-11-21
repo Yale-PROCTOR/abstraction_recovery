@@ -22,6 +22,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
+from abstractions.rules import RECOVERY_BOUNDARIES
 from common import (
     IDENTIFY_VERSION,
     BackendError,
@@ -114,9 +115,10 @@ _TELEMETRY = Telemetry(
     default_model="claude-code",
     prompt_versions={
         "identify": IDENTIFY_VERSION,
-        "transform": 14,
-        "repair": 2,
-        "refine": 1,
+        "transform": 15,
+        "repair": 3,
+        "refine": 2,
+        "validation_repair": 2,
     },
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
@@ -146,16 +148,20 @@ def extra_metadata() -> dict[str, Any]:
     return {"turns": _TURNS["n"]}
 
 
-_REPAIR_PROMPT = """\
+_REPAIR_PROMPT = (
+    RECOVERY_BOUNDARIES.agentic
+    + """\
 Your rewrite of `{function}` in `{file}` left the crate not compiling.
 `cargo build` reported:
 
 {errors}
 
-Fix ONLY what is needed so `cargo build` succeeds, keeping the
-std-collection rewrite and the original signature / `extern "C"` linkage.
+Fix ONLY what is needed so `cargo build` succeeds, keeping the recovered
+abstraction wherever compatible with RECOVERY BOUNDARIES and preserving the
+original public signatures / `extern "C"` linkage.
 Run `cargo build` to confirm before finishing.
 """
+)
 
 
 def identify_candidates(

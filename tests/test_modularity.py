@@ -212,7 +212,7 @@ def test_decline_reason_reads_the_last_declined_line() -> None:
 
 def test_transform_prompts_allow_boundary_unsafe_and_batches() -> None:
     one = Candidate(kind="result", file="a.rs", function="f", description="")
-    assert "UNSAFE ONLY AT THE API" in common.agentic_transform_prompt(one)
+    assert "SAFE INSIDE, PRESERVE ENTRYPOINTS" in common.agentic_transform_prompt(one)
     assert "names several functions" not in common.agentic_transform_prompt(one)
     two = common.batch_candidate([one, Candidate("result", "a.rs", "g", "")])
     assert two.function == "f, g"
@@ -272,11 +272,9 @@ def test_family_rules_render() -> None:
 def test_every_transform_keeps_unsafe_at_the_api() -> None:
     for kind in ("vec", "tagged_union", "result", "drop", "generic"):
         c = Candidate(kind=kind, file="a.rs", function="f", description="")
-        assert "SAFE INSIDE, UNSAFE ONLY AT THE API" in common.agentic_transform_prompt(
-            c
-        )
+        assert "SAFE INSIDE, PRESERVE ENTRYPOINTS" in common.agentic_transform_prompt(c)
     vec = Candidate(kind="vec", file="a.rs", function="f", description="")
-    assert "SAFE INSIDE, UNSAFE ONLY AT THE API" in (
+    assert "SAFE INSIDE, PRESERVE ENTRYPOINTS" in (
         common.single_transform_prompt(vec, "x") or ""
     )
 

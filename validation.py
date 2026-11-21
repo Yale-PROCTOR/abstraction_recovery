@@ -16,6 +16,7 @@ from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from abstractions.rules import RECOVERY_BOUNDARIES
 from common import BackendError, contract
 
 
@@ -370,8 +371,10 @@ class FinalValidation:
                 break
             prompt = (
                 contract(manifest)
+                + RECOVERY_BOUNDARIES.agentic
                 + f"""Repair the implementation of this Rust project after abstraction recovery.
-Preserve its observable behavior, public API and recovered abstractions.
+Preserve its observable behavior, public API and recovered abstractions that satisfy
+RECOVERY BOUNDARIES.
 Only edit implementation files and necessary Cargo build configuration.
 Do not edit tests, test vectors, expected outputs, runners, testinfra.toml or proctor.toml.
 Do not weaken or bypass the oracle. Run `cargo build --release` to check your edits.

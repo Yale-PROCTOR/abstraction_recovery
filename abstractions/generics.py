@@ -44,8 +44,9 @@ a concrete element type (one copy per type -- an `_int`, a `_double`, ...).
 Unify them into ONE generic core.
 
 Rules:
-- Define a single generic type / function -- `struct Array<T>` + a generic `impl`,
-  or `fn foo<T>(...)` -- that captures the shared logic once.
+- Define a single generic type / function -- `struct Array<T>` with free
+  functions, or `fn foo<T>(...)` -- that captures the shared logic once. Introduce
+  no methods or `impl` blocks; decline if free functions cannot express it.
 - Keep EVERY `extern "C"` / `#[no_mangle]` symbol: because `extern "C"` cannot be
   generic, each concrete per-type function stays as a THIN wrapper that calls the
   generic core at the right `T`. Callers and the public API do NOT change.

@@ -546,7 +546,7 @@ def test_agentic_validation_repair_reuses_configured_backend_model_and_timeout(
     assert seen[0][0] == ("test failure diagnostics", tmp_path)
     assert seen[0][1]["model"] == "provider/model" and seen[0][1]["timeout"] == 77
     assert backend.tail()["usage"]["calls"] == before + 1
-    assert backend.tail()["prompts"][-1] == {"id": "validation_repair", "version": 1}
+    assert backend.tail()["prompts"][-1] == {"id": "validation_repair", "version": 2}
 
 
 def test_claude_model_is_used_for_recovery_and_repairs(tmp_path, monkeypatch):

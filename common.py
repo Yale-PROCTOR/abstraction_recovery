@@ -63,13 +63,13 @@ ALL_KINDS: frozenset[str] = base.active_kinds(list(REGISTRY))
 #: bump when any family's prompt wording changes. v10 and earlier were a single
 #: monolithic prompt; v11 is the same content assembled from the modular registry;
 #: v12 takes the analyzer candidates as hints and returns an ordered plan.
-IDENTIFY_VERSION = 18
+IDENTIFY_VERSION = 19
 
 #: default (all-families) identify prompt with no analyzer hints. Config-scoped
 #: assembly is ``identify_prompt()``.
-IDENTIFY_PROMPT: str = (
-    base.build_identify_template(list(REGISTRY)).format().replace("@@HINTS@@", "")
-)
+IDENTIFY_PROMPT: str = rules.RECOVERY_BOUNDARIES.agentic + base.build_identify_template(
+    list(REGISTRY)
+).format().replace("@@HINTS@@", "")
 
 _HINTS_INTRO = """
 A static analyzer found the candidates below. They are hints, not instructions:
@@ -95,12 +95,13 @@ def contract(manifest: dict[str, Any] | None) -> str:
 
 
 _CONTRACT_EXECUTABLE = """\
-CONTRACT. This crate is a PROGRAM: its only contract is what it reads, prints
-and returns. No function is called from outside the crate, so no
+CONTRACT. This crate is a PROGRAM: preserve what it reads, prints and returns,
+and the entrypoints protected by RECOVERY BOUNDARIES below.
+No function is called from outside the crate, so no
 `extern "C"` / `#[no_mangle]` signature, struct layout or node representation is
 public. Wherever the rules below say the public API or the `extern "C"` boundary,
-read: the program's observable behavior. Every caller is in this crate and may be
-rewritten.
+read: the program's observable behavior. Internal callers may be rewritten only
+within RECOVERY BOUNDARIES: `main` stays unchanged and `main_0` keeps its signature.
 
 """
 
@@ -108,8 +109,9 @@ _CONTRACT_LIBRARY = """\
 CONTRACT. This crate is a LIBRARY. Its public API is exactly these functions:
 {api}. They keep their signatures, linkage and observable results. Wherever the
 rules below say the public API or the `extern "C"` boundary, they mean these
-functions only. Any other function is internal: its callers are all in this crate,
-so it may change its signature (for example, to return a `Result`).
+functions only. Other functions are internal and may change their signatures
+(for example, to return a `Result`) only within RECOVERY BOUNDARIES: `main` stays
+unchanged and `main_0` keeps its signature.
 
 """
 
@@ -125,6 +127,7 @@ def identify_prompt(
     narrows what the model is asked to look for."""
     template = (
         contract(manifest)
+        + rules.RECOVERY_BOUNDARIES.agentic
         + base.build_identify_template(active_modules(config)).format()
     )
     block = ""
@@ -221,8 +224,9 @@ found these problems:
 
 @@CRITIQUE@@
 
-Fix them and keep the recovery. The crate must still build and behave exactly as
-before. The rules for the recovery still apply:
+Fix them and keep the recovery wherever compatible with RECOVERY BOUNDARIES.
+The crate must still build and behave exactly as before. The rules for the
+recovery still apply:
 
 @@RULES@@
 - Where a point above conflicts with a rule, follow the rule. For example, a

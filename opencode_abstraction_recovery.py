@@ -255,9 +255,10 @@ _TELEMETRY = Telemetry(
     default_model="opencode",
     prompt_versions={
         "identify": IDENTIFY_VERSION,
-        "transform": 14,
-        "repair": 2,
-        "refine": 1,
+        "transform": 15,
+        "repair": 3,
+        "refine": 2,
+        "validation_repair": 2,
     },
     extra_usage=("cached_write_tokens", "reasoning_tokens"),
 )

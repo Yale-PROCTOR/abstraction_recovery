@@ -27,6 +27,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from abstractions.rules import RECOVERY_BOUNDARIES
 from common import (
     IDENTIFY_VERSION,
     KIND_TARGET,
@@ -61,9 +62,10 @@ _TELEMETRY = Telemetry(
     default_model=_DEFAULT_MODEL,
     prompt_versions={
         "identify": IDENTIFY_VERSION,
-        "transform": 12,
-        "repair": 1,
-        "refine": 1,
+        "transform": 13,
+        "repair": 2,
+        "refine": 2,
+        "validation_repair": 2,
     },
 )
 _USAGE = _TELEMETRY.usage  # same dict the telemetry object accumulates into
@@ -178,7 +180,9 @@ _TRANSFORM_SYS = (
 
 _REPAIR_SYS = _TRANSFORM_SYS
 
-_REPAIR_USER = """\
+_REPAIR_USER = (
+    RECOVERY_BOUNDARIES.agentic
+    + """\
 Your `{target}` recovery of `{file}` left the crate not compiling.
 `cargo build` reported:
 
@@ -190,13 +194,17 @@ Current contents of `{file}`:
 ```
 
 Fix ONLY what is needed so the crate compiles, keeping the `{target}` recovery
-and the original `extern "C"` signatures. Output the COMPLETE fixed contents of
-`{file}` and NOTHING else.
+wherever compatible with RECOVERY BOUNDARIES and preserving the original
+`extern "C"` signatures. Output the COMPLETE fixed contents of `{file}` and
+NOTHING else.
 """
+)
 
 _REFINE_SYS = _TRANSFORM_SYS
 
-_REFINE_USER = """\
+_REFINE_USER = (
+    RECOVERY_BOUNDARIES.agentic
+    + """\
 Your `{target}` recovery of `{file}` compiles, but a static-analysis pass found
 avoidable, non-idiomatic residue:
 
@@ -207,13 +215,15 @@ Current contents of `{file}`:
 {content}
 ```
 
-Address every point above WITHOUT changing observable behavior or any
-`extern "C"` / `#[no_mangle]` signature (keep those byte-for-byte). Keep the
-`{target}` recovery; drive the flagged unsafe / raw-pointer / C-allocation
-residue toward zero by expressing it through the safe `{target}` API. The crate
-MUST still compile. Output the COMPLETE rewritten contents of `{file}` and
-NOTHING else.
+Address every point above consistent with RECOVERY BOUNDARIES, WITHOUT changing
+observable behavior or any `extern "C"` / `#[no_mangle]` signature (keep those
+byte-for-byte). Keep the
+`{target}` recovery wherever compatible with those boundaries; drive the flagged
+unsafe / raw-pointer / C-allocation residue toward zero by expressing it through
+the safe `{target}` API. The crate MUST still compile. Output the COMPLETE
+rewritten contents of `{file}` and NOTHING else.
 """
+)
 
 
 # --- backend interface -------------------------------------------------------

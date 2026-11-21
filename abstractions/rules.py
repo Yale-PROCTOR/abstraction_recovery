@@ -30,23 +30,48 @@ class Rule:
     batch_only: bool = False
 
 
+RECOVERY_BOUNDARIES = Rule(
+    name="recovery-boundaries",
+    agentic="""\
+- RECOVERY BOUNDARIES. These restrictions take precedence over every recovery,
+  refinement and repair goal, including removing unsafe code:
+  - Introduce no source-authored methods, associated functions or `impl` blocks,
+    including manual trait implementations. Express recovered operations and
+    conversions as free functions. Standard-library methods remain usable.
+  - Preserve every original `main` function exactly: its body, signature,
+    attributes, name and module/file location. Keep the names, paths and callable
+    interfaces referenced by unchanged `main` compatible with it.
+  - Preserve every original `main_0` signature exactly, including its name,
+    visibility, safety qualifier, ABI, generics, parameters and return type.
+    Keep types referenced by that signature unchanged in meaning. Its body may
+    recover internally through free helpers, converting back to the original
+    interface before returning.
+  - Compare against the original stage input, not a previous recovery or repair.
+    Restore any earlier violation of these boundaries when refining or repairing.
+
+""",
+)
+
+
 SAFE_INSIDE = Rule(
     name="safe-inside",
     agentic="""\
-- SAFE INSIDE, UNSAFE ONLY AT THE API. This is about the code this recovery
+- SAFE INSIDE, PRESERVE ENTRYPOINTS. This is about the code this recovery
   writes or changes; leftover C2Rust `unsafe` in code it doesn't touch stays as
-  it is. In that code the goal is safe Rust everywhere except the public API:
-  - The public API functions keep their C signatures, so they are the only place
-    raw pointers are handled: check for null, turn each pointer into a reference
-    or value once, and call safe code.
-  - Every internal function you write or change, and the logic you move out of a
-    public function, is safe Rust: it takes references (`&T`, `&mut T`), slices
-    and owned values, not raw pointers, and is not an `unsafe fn`.
+  it is. Preserve `main` and the complete `main_0` signature as required above.
+  In other code the goal is safe Rust everywhere except the public API:
+  - Handle raw pointers at the public API boundary or inside the preserved
+    `main_0` interface: check for null, turn each pointer into a reference or
+    value once, and call safe free functions.
+  - Every other internal function you write or change, and the logic you move
+    out of a public function or `main_0`, is safe Rust: it takes references
+    (`&T`, `&mut T`), slices and owned values, not raw pointers, and is not an
+    `unsafe fn`.
   - Remove the `unsafe` the recovery makes unnecessary: pointer walks, offset
     arithmetic and manual allocation of what the new abstraction now owns.
   - The only other `unsafe` allowed is calling a function pointer the C caller
     supplied (a comparator, a hash or free callback); wrap it in one small helper
-    (an `Ord` impl, a closure).
+    (a free function or a closure).
 """,
 )
 
@@ -55,8 +80,8 @@ KEEP_API = Rule(
     agentic="""\
 - KEEP THE API, CHANGE THE INSIDE. A type the public API takes or returns keeps
   its exact C layout, but only at the boundary: each public function converts the
-  C value to the idiomatic type on entry (a `From`/`TryFrom` impl or a small
-  helper) and back on exit, and everything inside works on the idiomatic type.
+  C value to the idiomatic type on entry through a small free helper and back on
+  exit, and everything inside works on the idiomatic type.
   Recover as much of the inside as the API allows; an exposed type is a reason
   to convert at the boundary, not to stop.
 """,
@@ -118,19 +143,22 @@ DECLINE = Rule(
     name="decline",
     agentic="""\
 - Decline only if the recovery can't be done without changing an `extern "C"`
-  signature or the observable behavior, or an earlier recovery already replaced
-  or removed what `{function}` names. A partial recovery beats none. To decline,
+  signature or the observable behavior, would violate RECOVERY BOUNDARIES, or an
+  earlier recovery already replaced or removed what `{function}` names. A
+  partial recovery within those boundaries beats none. To decline,
   change NOTHING and end your reply with one line: `DECLINED: <one-line reason>`.
 """,
     single="""\
 - Decline only if the recovery can't be done without changing an `extern "C"`
-  signature or the observable behavior, or an earlier recovery already replaced
-  or removed what `{function}` names. A partial recovery beats none. To decline,
+  signature or the observable behavior, would violate RECOVERY BOUNDARIES, or an
+  earlier recovery already replaced or removed what `{function}` names. A
+  partial recovery within those boundaries beats none. To decline,
   reply with ONLY one line instead of the file: `DECLINED: <one-line reason>`.
 """,
 )
 
 RULES: tuple[Rule, ...] = (
+    RECOVERY_BOUNDARIES,
     SAFE_INSIDE,
     KEEP_API,
     MEMORY_SAFE,
