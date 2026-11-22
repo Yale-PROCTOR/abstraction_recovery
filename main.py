@@ -680,6 +680,25 @@ def main() -> int:
             "stage_version": STAGE_VERSION,
             "error": f"{type(exc).__name__}: {exc}",
         }
+        framework = envelope.get("framework") if isinstance(envelope, dict) else None
+        inputs = envelope.get("inputs") if isinstance(envelope, dict) else None
+        source = inputs.get("rust_project") if isinstance(inputs, dict) else None
+        try:
+            no_fail = (
+                isinstance(framework, dict)
+                and framework.get("no_fail") is True
+                and isinstance(source, str)
+                and bool(source)
+                and Path(source).is_dir()
+            )
+        except OSError:
+            no_fail = False
+        if no_fail:
+            output.update(
+                status="skipped",
+                metadata={"no_fail": True, "skip_reason": output["error"]},
+                error=None,
+            )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(output, indent=2) + "\n", encoding="utf-8")
     return 0 if output["status"] != "failure" else 1
